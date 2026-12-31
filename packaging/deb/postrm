@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+unit=/etc/systemd/system/xdcc-daemon.service
+
+if [ "$1" = purge ]; then
+    # Leaving early also keeps the manual unit enabled.
+    if [ -s $unit ] && ! grep -q '^ExecStart=/usr/bin/xdcc-daemon ' $unit; then
+        echo "xdcc-daemon: keeping /etc/xdcc and /var/lib/xdcc, $unit uses them."
+        exit 0
+    fi
+    rm -rf /etc/xdcc /var/lib/xdcc
+fi
+
+#DEBHELPER#

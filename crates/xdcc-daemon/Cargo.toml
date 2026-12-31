@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT"
+description = "Search the packs of XDCC bots and download them from a browser"
+homepage = "https://github.com/jdrouet/xdcc"
 
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
@@ -19,3 +21,21 @@ webpki-roots = "1"
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 tokio = { version = "1.55.1", default-features = false, features = ["macros", "net", "process", "rt", "test-util"] }
+
+[package.metadata.deb]
+maintainer = "Jeremie Drouet <jdrouet@users.noreply.github.com>"
+copyright = "2026, Jeremie Drouet <jdrouet@users.noreply.github.com>"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+A daemon that connects to IRC networks, indexes the packs that bots announce \
+and serves a web UI to search them. It relays a requested pack to the browser \
+and keeps no copy."""
+depends = "passwd"
+section = "net"
+priority = "optional"
+maintainer-scripts = "../../packaging/deb"
+systemd-units = { unit-scripts = "../../target/deb" }
+assets = [
+    ["target/release/xdcc-daemon", "usr/bin/", "755"],
+    ["../../target/deb/xdcc-daemon/licenses/**/*", "usr/share/doc/xdcc-daemon/licenses/", "644"],
+]

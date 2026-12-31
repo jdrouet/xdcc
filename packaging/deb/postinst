@@ -1,0 +1,31 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+configure | abort-upgrade | abort-remove | abort-deconfigure)
+    if ! getent passwd xdcc >/dev/null; then
+        if getent group xdcc >/dev/null; then
+            group="--gid xdcc"
+        else
+            group=--user-group
+        fi
+        useradd --system $group --no-create-home --home-dir /var/lib/xdcc --shell /usr/sbin/nologin xdcc
+    fi
+    [ -e /etc/xdcc ] || install -d -g xdcc -m 750 /etc/xdcc
+    [ -e /etc/xdcc/xdcc.env ] || install -m 600 /dev/null /etc/xdcc/xdcc.env
+    ;;
+esac
+
+#DEBHELPER#
+
+if [ "$1" = configure ] && [ ! -e /etc/xdcc/xdcc.toml ]; then
+    cat <<'MESSAGE'
+xdcc-daemon: write /etc/xdcc/xdcc.toml (group xdcc, mode 640), for example:
+
+  sudo install -g xdcc -m 640 xdcc.toml /etc/xdcc/xdcc.toml
+
+See https://github.com/jdrouet/xdcc#configuration, then:
+
+  sudo systemctl start xdcc-daemon
+MESSAGE
+fi

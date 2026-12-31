@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+
+unit=/etc/systemd/system/xdcc-daemon.service
+
+case "$1" in
+install | upgrade)
+    if [ -s $unit ] && ! grep -q '^ExecStart=/usr/bin/xdcc-daemon ' $unit; then
+        cat >&2 <<'MESSAGE'
+xdcc-daemon: a manual installation was found. Nothing was changed.
+Your configuration and index will be kept. Run these, then install again:
+
+  sudo systemctl disable --now xdcc-daemon
+  sudo rm /etc/systemd/system/xdcc-daemon.service /usr/local/bin/xdcc-daemon
+  sudo systemctl daemon-reload
+
+If the service is not running after the install:
+
+  sudo systemctl enable --now xdcc-daemon
+MESSAGE
+        exit 1
+    fi
+    ;;
+esac
+
+#DEBHELPER#
