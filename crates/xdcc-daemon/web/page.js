@@ -65,7 +65,10 @@ async function request(path, bearer) {
 
 const isPack = (pack) =>
   ["network", "bot", "file_name"].every((key) => typeof pack?.[key] === "string") &&
-  ["number", "approximate_size", "last_seen"].every((key) => Number.isSafeInteger(pack[key]));
+  ["number", "last_seen"].every((key) => Number.isSafeInteger(pack[key])) &&
+  // Bots can announce more than a number holds exactly.
+  Number.isFinite(pack.approximate_size) &&
+  pack.approximate_size >= 0;
 
 const isPage = ({ status, body }) =>
   status === 200 &&

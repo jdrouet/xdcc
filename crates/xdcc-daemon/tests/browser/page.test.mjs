@@ -30,6 +30,7 @@ const PACKS = [
   ["1M", LONG_NAME],
   ["1M", HEBREW_NAME],
   ...Array.from({ length: 60 }, (_, i) => ["7M", `Lengthy.File.${String(i + 1).padStart(3, "0")}.mkv`]),
+  ["9000T", "huge.claim.img"],
   // Announced last: once it is found, every pack is stored.
   ["1M", "zz.marker"],
 ];
@@ -352,6 +353,14 @@ test("check 6: a result shows six values in light and dark", async () => {
     const colour = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     assert.equal(colour, background);
   }
+});
+
+test("a size above what a number holds exactly is shown", async () => {
+  const page = await signedIn();
+  await search(page, "huge claim");
+
+  await says(page, "#results-title", '1 pack for "huge claim"');
+  await says(page, "#packs dd", "about 9000 TB");
 });
 
 test("check 9: no sideways scrolling on a 320px wide screen", async () => {
