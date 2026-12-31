@@ -85,8 +85,8 @@ After the welcome, the daemon sends `IDENTIFY name password` to `address`. The l
 The login counts as refused:
 
 - with SASL, on numeric `902`, or on `904` after the password was sent,
-- with NickServ, on a message from `prefix` that contains `invalid password`, `password incorrect`, `incorrect password`, `authentication failed`, `isn't registered`, `is not registered` or `is not a registered`,
-- with NickServ, when 30 seconds pass without confirmation although a user with the nickname of NickServ answered. This covers wording the daemon does not know, and a wrong `prefix`.
+- with NickServ, on a message from `prefix` that contains `invalid password`, `password incorrect`, `incorrect password` or `authentication failed`,
+- with NickServ, when 30 seconds pass without confirmation although a user with the nickname of NickServ answered. This covers an unknown account, wording the daemon does not know, and a wrong `prefix`.
 
 Not covered:
 

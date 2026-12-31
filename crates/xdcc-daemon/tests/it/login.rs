@@ -370,6 +370,21 @@ async fn identifies_with_nickserv_before_joining() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn joins_after_a_greeting_for_an_unregistered_nickname() {
+    let (mut server, _stop, _task) = start(nickserv_network("greeted")).await;
+    register(&mut server).await;
+    identify(&mut server, "finder").await;
+
+    let greeting = "Your nickname is not registered. To register it, use: \
+                    /msg NickServ REGISTER password email";
+    notice(&mut server, PREFIX, greeting).await;
+    sync(&mut server).await;
+
+    notice(&mut server, PREFIX, "You are now identified for keeper.").await;
+    server.expect("JOIN #one").await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn ignores_a_confirmation_from_someone_else() {
     let (mut server, _stop, _task) = start(nickserv_network("impostor")).await;
     register(&mut server).await;
@@ -406,9 +421,9 @@ async fn waits_ten_minutes_when_nickserv_refuses() {
         ("Password incorrect.", 0),
         ("Incorrect password", 0),
         ("Authentication failed.", 0),
-        ("\x02keeper\x02 isn't registered.", 0),
-        ("Your nick is not registered.", 0),
-        ("keeper is not a registered nickname.", 0),
+        ("\x02keeper\x02 isn't registered.", 30),
+        ("Your nick is not registered.", 30),
+        ("keeper is not a registered nickname.", 30),
         ("Nope.", 30),
     ];
     for (index, (reply, seconds)) in replies.into_iter().enumerate() {

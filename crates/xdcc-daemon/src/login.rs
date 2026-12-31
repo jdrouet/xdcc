@@ -18,14 +18,12 @@ const CONFIRMATIONS: [&str; 3] = [
     "password accepted",
     "you are now logged in",
 ];
-const REFUSALS: [&str; 7] = [
+// Not "is not registered": services also greet an unregistered nickname with it.
+const REFUSALS: [&str; 4] = [
     "invalid password",
     "password incorrect",
     "incorrect password",
     "authentication failed",
-    "isn't registered",
-    "is not registered",
-    "is not a registered",
 ];
 
 pub(crate) struct Login<'a> {
