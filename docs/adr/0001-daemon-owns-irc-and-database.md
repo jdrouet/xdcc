@@ -5,7 +5,7 @@ Indexing and downloading both need to be present on the same networks, with the 
 ## Considered options
 
 - **Separate listener and downloader sharing the database**: less code, but two connections per network, with nickname conflicts and bots that see the request and the channel presence as two different users.
-- **Command line client first**: postponed. The web UI covers searching and downloading, and the API leaves room for a client.
+- **Command line client**: dropped. The web UI covers searching and downloading.
 
 ## Consequences
 
