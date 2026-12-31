@@ -55,8 +55,6 @@ test "$(property Result)" = success
 deb=$PWD/dist/xdcc-daemon_$(dpkg --print-architecture).deb
 version=$("$dir/xdcc-daemon" --version | cut -d' ' -f2)
 bash packaging/deb/build.sh dist/*.tar.gz "$tmp/check.deb" "$version~check"
-# A policy script can keep the package from starting or stopping the service.
-if [ -e /usr/sbin/policy-rc.d ]; then cat /usr/sbin/policy-rc.d; fi
 
 dpkg-deb -x "$deb" "$tmp/deb"
 cmp "$dir/xdcc-daemon" "$tmp/deb/usr/bin/xdcc-daemon"

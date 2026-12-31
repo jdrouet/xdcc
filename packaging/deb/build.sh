@@ -3,12 +3,9 @@
 set -euo pipefail
 umask 022
 
-if (($# < 2)); then
-    echo "usage: $0 <archive.tar.gz> <output.deb> [version]" >&2
-    exit 2
-fi
-archive=$(realpath "$1")
-output=$(realpath -m "$2")
+usage="usage: $0 <archive.tar.gz> <output.deb> [version]"
+archive=$(realpath "${1:?$usage}")
+output=$(realpath -m "${2:?$usage}")
 cd "$(dirname "$0")/../.."
 
 release=${CARGO_TARGET_DIR:-target}/release
