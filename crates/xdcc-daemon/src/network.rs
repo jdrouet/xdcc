@@ -285,6 +285,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     && !matches!(slot.state, State::Joined(_))
                 {
                     slot.state = State::Joined(Instant::now());
+                    let channel = &slot.channel.name;
+                    tracing::info!(network = %self.network.name, %channel, "joined");
                 }
             }
             "KICK" if same_name(param(1), &self.nickname) => {

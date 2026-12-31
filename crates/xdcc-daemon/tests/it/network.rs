@@ -457,6 +457,32 @@ async fn logs_why_the_server_closed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn logs_each_join_once() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let network = network("joined", None, &[("#one", Some("sesame"))]);
+    let (mut server, _stop, _task) = start(network).await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    server.expect("JOIN #one sesame").await;
+    sync(&mut server).await;
+    let joined = || log.0.lock().unwrap().matches("message=joined\n").count();
+    assert_eq!(joined(), 0);
+
+    server.send(":finder!f@host.example JOIN #ONE").await;
+    sync(&mut server).await;
+    assert_eq!(joined(), 1);
+    server.send(":finder!f@host.example JOIN #ONE").await;
+    sync(&mut server).await;
+    assert_eq!(joined(), 1);
+
+    let log = log.0.lock().unwrap();
+    let event = "message=joined\nnetwork=alpha\nchannel=#one\n";
+    assert!(log.contains(event), "{log}");
+    assert!(!log.contains("sesame"), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn sends_no_join_once_stopped() {
     let (mut server, stop, _task) = start(one_channel("no-join")).await;
     register(&mut server).await;
