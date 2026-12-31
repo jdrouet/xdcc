@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -20,47 +20,105 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::config::{Config, Network};
+use crate::index::{Index, Pack};
 use crate::network::{stay_connected, stopped};
 
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+const STORE_LIMIT: Duration = Duration::from_secs(2);
+const PACK_QUEUE: usize = 1024;
 
-/// Connects to every network until `stop` becomes true or loses its sender.
-/// Fails if the task of a network panics.
-pub async fn run(config: Config, mut stop: watch::Receiver<bool>) -> Result<(), JoinError> {
+/// Connects to every network and indexes the announced packs until `stop` becomes true or
+/// loses its sender. Fails if a task panics.
+pub async fn run(
+    config: Config,
+    index: Index,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), JoinError> {
+    let (packs, queue) = mpsc::channel(PACK_QUEUE);
+    // Not in the set: it must outlive the networks to store what they queued.
+    let mut writer = tokio::task::spawn_blocking(move || store(&index, queue));
     let mut tasks = JoinSet::new();
     for network in config.networks {
-        spawn(&mut tasks, network, stop.clone());
+        spawn(&mut tasks, network, packs.clone(), stop.clone());
     }
-    loop {
+    let mut writing = true;
+    let mut ended = loop {
         tokio::select! {
-            () = stopped(&mut stop) => break,
-            Some(ended) = tasks.join_next() => ended?,
+            () = stopped(&mut stop) => break Ok(()),
+            Some(task) = tasks.join_next() => if task.is_err() {
+                break task;
+            },
+            written = &mut writer => {
+                writing = false;
+                break written;
+            }
+        }
+    };
+    if ended.is_ok() {
+        let drain = async {
+            while let Some(task) = tasks.join_next().await {
+                task?;
+            }
+            Ok(())
+        };
+        ended = timeout(SHUTDOWN_LIMIT, drain).await.unwrap_or(Ok(()));
+    }
+    tasks.abort_all();
+    while let Some(task) = tasks.join_next().await {
+        if let Err(error) = task
+            && error.is_panic()
+        {
+            ended = ended.and(Err(error));
         }
     }
-    let drain = async {
-        while let Some(ended) = tasks.join_next().await {
-            ended?;
+    // The writer ends once the queue has no sender left.
+    drop(packs);
+    if writing {
+        match timeout(STORE_LIMIT, writer).await {
+            Ok(written) => ended = ended.and(written),
+            Err(_) => tracing::error!("packs still queued may be lost"),
         }
-        Ok(())
-    };
-    // Dropping the set aborts the tasks still running.
-    timeout(SHUTDOWN_LIMIT, drain).await.unwrap_or(Ok(()))
+    }
+    ended
 }
 
-fn spawn(tasks: &mut JoinSet<()>, network: Network, stop: watch::Receiver<bool>) {
+fn store(index: &Index, mut queue: mpsc::Receiver<Pack>) {
+    while let Some(pack) = queue.blocking_recv() {
+        if let Err(error) = index.record(&pack) {
+            not_stored(&pack, &error.to_string());
+        }
+    }
+}
+
+fn not_stored(pack: &Pack, reason: &str) {
+    tracing::error!(
+        network = %pack.network,
+        bot = ?pack.bot,
+        number = pack.announcement.number.get(),
+        %reason,
+        "pack not stored"
+    );
+}
+
+fn spawn(
+    tasks: &mut JoinSet<()>,
+    network: Network,
+    packs: mpsc::Sender<Pack>,
+    stop: watch::Receiver<bool>,
+) {
     let host = network.host.clone();
     let port = network.port;
     match network.tls.clone().map(Arc::new) {
         Some(roots) => {
             let connect = move || connect_tls(host.clone(), port, roots.clone());
-            tasks.spawn(stay_connected(network, connect, stop));
+            tasks.spawn(stay_connected(network, packs, connect, stop));
         }
         None => {
             let connect = move || {
                 let host = host.clone();
                 async move { TcpStream::connect((host, port)).await }
             };
-            tasks.spawn(stay_connected(network, connect, stop));
+            tasks.spawn(stay_connected(network, packs, connect, stop));
         }
     }
 }

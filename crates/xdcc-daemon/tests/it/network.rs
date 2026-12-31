@@ -2,15 +2,17 @@ use std::fmt::Write;
 use std::fs;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::io::DuplexStream;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tracing::field::{Field, Visit};
 use tracing::span;
 use xdcc_daemon::config::{Config, Network};
+use xdcc_daemon::index::Pack;
 use xdcc_daemon::network::stay_connected;
 
 use crate::fake_server::FakeServer;
@@ -48,11 +50,15 @@ pub(crate) type Started = (
 );
 
 /// The server side of each connection the daemon makes.
-pub(crate) struct Connections(mpsc::UnboundedReceiver<DuplexStream>);
+pub(crate) struct Connections {
+    streams: mpsc::UnboundedReceiver<DuplexStream>,
+    /// What the daemon queued for the index.
+    packs: mpsc::Receiver<Pack>,
+}
 
 impl Connections {
     pub(crate) async fn accept(&mut self) -> FakeServer<DuplexStream> {
-        let connection = timeout(Duration::from_secs(2 * 60 * 60), self.0.recv()).await;
+        let connection = timeout(Duration::from_secs(2 * 60 * 60), self.streams.recv()).await;
         FakeServer::new(connection.expect("no connection").unwrap())
     }
 }
@@ -61,6 +67,16 @@ pub(crate) fn listen(
     network: Network,
     buffer: usize,
 ) -> (Connections, watch::Sender<bool>, JoinHandle<()>) {
+    listen_with_queue(network, buffer, 64)
+}
+
+/// Like `listen`, with room for `queue` packs.
+fn listen_with_queue(
+    network: Network,
+    buffer: usize,
+    queue: usize,
+) -> (Connections, watch::Sender<bool>, JoinHandle<()>) {
+    let (packs, queued) = mpsc::channel(queue);
     let (connections, accepted) = mpsc::unbounded_channel();
     let connect = move || {
         let (client, server) = tokio::io::duplex(buffer);
@@ -69,8 +85,12 @@ pub(crate) fn listen(
         std::future::ready(Ok(client))
     };
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(stay_connected(network, connect, stopped));
-    (Connections(accepted), stop, task)
+    let task = tokio::spawn(stay_connected(network, packs, connect, stopped));
+    let connections = Connections {
+        streams: accepted,
+        packs: queued,
+    };
+    (connections, stop, task)
 }
 
 pub(crate) async fn start(network: Network) -> Started {
@@ -216,7 +236,8 @@ async fn stops_while_connecting() {
     let (stop, stopped) = watch::channel(false);
     let connect = std::future::pending::<io::Result<DuplexStream>>;
     let network = network("connecting", None, &[("#one", None)]);
-    let task = tokio::spawn(stay_connected(network, connect, stopped));
+    let (packs, _queued) = mpsc::channel(1);
+    let task = tokio::spawn(stay_connected(network, packs, connect, stopped));
     tokio::task::yield_now().await;
     let dropped = Instant::now();
 
@@ -389,7 +410,9 @@ async fn gives_up_on_a_connection_that_never_answers() {
         std::future::pending::<io::Result<DuplexStream>>()
     };
     let (_stop, stopped) = watch::channel(false);
-    let _task = tokio::spawn(stay_connected(one_channel("pending"), connect, stopped));
+    let (packs, _queued) = mpsc::channel(1);
+    let network = one_channel("pending");
+    let _task = tokio::spawn(stay_connected(network, packs, connect, stopped));
     let first = attempted.recv().await.unwrap();
     let second = attempted.recv().await.unwrap();
     assert_eq!(second - first, Duration::from_secs(30 + 10));
@@ -822,4 +845,175 @@ async fn escapes_control_characters_in_logs() {
     let log = log.0.lock().unwrap();
     assert!(log.contains(r"\u{1b}[31mred\r\u{3}"), "{log}");
     assert!(!log.contains(['\x1b', '\x03', '\r']), "{log:?}");
+}
+
+/// Sends a line from a bot with a full prefix.
+async fn say(server: &mut FakeServer<DuplexStream>, bot: &str, to: &str, text: &str) {
+    server
+        .send(format!(":{bot}!p@host.example PRIVMSG {to} :{text}"))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_an_announcement() {
+    let network = network("announced", None, &[("#one", None), ("#two", None)]);
+    let (mut connections, _stop, _task) = listen(network, 1024);
+    let mut server = connections.accept().await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    server.expect("JOIN #one").await;
+    server.expect("JOIN #two").await;
+    let before = SystemTime::now();
+
+    let text = "\x02#7 \x02  3x [1.5K] \x0304,12Some.File.tar\x0f";
+    say(&mut server, "PackBot", "#one", text).await;
+    say(&mut server, "Other|Bot", "#TWO", "#8 0x [2M] other.mkv").await;
+    sync(&mut server).await;
+
+    let expected = [
+        ("PackBot", "packbot", 7, "Some.File.tar", 1536),
+        ("Other|Bot", "other|bot", 8, "other.mkv", 2 << 20),
+    ];
+    for (bot, bot_key, number, file_name, size) in expected {
+        let pack = connections.packs.try_recv().unwrap();
+        assert_eq!(pack.network, "alpha");
+        assert_eq!(pack.bot, bot);
+        assert_eq!(pack.bot_key, bot_key);
+        assert_eq!(pack.announcement.number.get(), number);
+        assert_eq!(pack.announcement.file_name, file_name);
+        assert_eq!(pack.announcement.approximate_size, size);
+        assert!((before..=SystemTime::now()).contains(&pack.last_seen));
+    }
+    assert_eq!(connections.packs.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ignores_what_is_not_an_announcement() {
+    let (mut connections, _stop, _task) = listen(one_channel("not-announced"), 1024);
+    let mut server = connections.accept().await;
+    join(&mut server).await;
+
+    let pack = "#1 1x [1M] a.mkv";
+    say(&mut server, "PackBot", "#one", "hello everyone").await;
+    say(&mut server, "PackBot", "finder", pack).await;
+    say(&mut server, "PackBot", "#other", pack).await;
+    for to in ["finder", "#one"] {
+        server
+            .send(format!(":PackBot!p@host.example NOTICE {to} :{pack}"))
+            .await;
+    }
+    server.send(format!("PRIVMSG #one :{pack}")).await;
+    for prefix in [
+        "irc.example",
+        "PackBot",
+        "PackBot!p",
+        "PackBot@host.example",
+        "!p@host.example",
+        "PackBot!@host.example",
+        "PackBot!p@",
+        "Pack\x02Bot!p@host.example",
+        "Pack\tBot!p@host.example",
+    ] {
+        server.send(format!(":{prefix} PRIVMSG #one :{pack}")).await;
+    }
+    sync(&mut server).await;
+
+    assert_eq!(connections.packs.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test(start_paused = true)]
+async fn follows_the_case_mapping_of_the_network() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let cases = [
+        (None, "bot{a}~"),
+        (Some("ascii"), "bot[a]^"),
+        (Some("rfc1459"), "bot{a}~"),
+        (Some("made-up"), "bot[a]^"),
+    ];
+
+    for (mapping, key) in cases {
+        let test = format!("mapping-{}", mapping.unwrap_or("none"));
+        let (mut connections, _stop, _task) = listen(one_channel(&test), 1024);
+        let mut server = connections.accept().await;
+        join(&mut server).await;
+        if let Some(mapping) = mapping {
+            server
+                .send(format!(
+                    ":irc.example 005 finder NICKLEN=30 CASEMAPPING={mapping} :are supported"
+                ))
+                .await;
+        }
+        say(&mut server, "Bot[A]^", "#one", "#1 1x [1M] a.mkv").await;
+        sync(&mut server).await;
+        assert_eq!(connections.packs.try_recv().unwrap().bot_key, key);
+
+        // The next connection starts over with the default.
+        drop(server);
+        let mut server = accept_after(&mut connections, 10).await;
+        join(&mut server).await;
+        say(&mut server, "Bot[A]^", "#one", "#1 1x [1M] a.mkv").await;
+        sync(&mut server).await;
+        assert_eq!(connections.packs.try_recv().unwrap().bot_key, "bot{a}~");
+    }
+
+    let log = log.0.lock().unwrap();
+    assert!(log.contains(r#"value="made-up""#), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn survives_hostile_announcements() {
+    let (mut connections, _stop, _task) = listen(one_channel("hostile-packs"), 1024);
+    let mut server = connections.accept().await;
+    join(&mut server).await;
+
+    let lines: &[&[u8]] = &[
+        b"#\xff 1x [1M] a.mkv",
+        b"#1 1x [\xfe] a.mkv",
+        b"#1 1x [\x0304",
+        b"\x03",
+        b"#99999999999999999999 1x [1M] a.mkv",
+        b"#1 1x [99999999999999999999T] a.mkv",
+        b"",
+    ];
+    for text in lines {
+        let line = [b":PackBot!p@host.example PRIVMSG #one :", *text].concat();
+        server.send(line).await;
+    }
+    server.send(":PackBot!p@host.example PRIVMSG #one").await;
+    server.send(":PackBot!p@host.example PRIVMSG").await;
+    server.send(":irc.example 005").await;
+    sync(&mut server).await;
+    say(&mut server, "PackBot", "#one", "#1 1x [1M] a.mkv").await;
+    sync(&mut server).await;
+
+    let pack = connections.packs.try_recv().unwrap();
+    assert_eq!(pack.announcement.file_name, "a.mkv");
+    assert_eq!(connections.packs.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keeps_the_connection_when_the_queue_is_full() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (mut connections, _stop, _task) = listen_with_queue(one_channel("full"), 1024, 1);
+    let mut server = connections.accept().await;
+    join(&mut server).await;
+
+    say(&mut server, "PackBot", "#one", "#1 1x [1M] a.mkv").await;
+    say(&mut server, "PackBot", "#one", "#2 1x [1M] b.mkv").await;
+    sync(&mut server).await;
+
+    let pack = connections.packs.try_recv().unwrap();
+    assert_eq!(pack.announcement.number.get(), 1);
+    let log = log.0.lock().unwrap();
+    for field in [
+        "message=pack not stored",
+        "network=alpha",
+        r#"bot="PackBot""#,
+        "number=2",
+        "reason=no available capacity",
+    ] {
+        assert!(log.contains(field), "{field}: {log}");
+    }
 }

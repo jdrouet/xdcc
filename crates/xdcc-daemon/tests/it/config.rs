@@ -50,6 +50,18 @@ fn loads_two_networks_with_defaults() {
     assert_eq!(channels, ["&one", "#two"]);
 }
 
+#[test]
+fn reads_where_to_keep_the_packs() {
+    let dir = temp_dir("config", "database");
+
+    let config = load(&dir, &network("", "")).unwrap();
+    assert_eq!(config.database, std::path::Path::new("xdcc.db"));
+
+    let content = "database = \"made-up/packs.db\"\n".to_owned() + &network("", "");
+    let config = load(&dir, &content).unwrap();
+    assert_eq!(config.database, std::path::Path::new("made-up/packs.db"));
+}
+
 /// A valid network with an account table holding `account`.
 fn with_account(extra: &str, account: &str) -> String {
     network(extra, "") + &format!("[networks.alpha.account]\n{account}\n")
