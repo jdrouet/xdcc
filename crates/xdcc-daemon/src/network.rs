@@ -2,15 +2,18 @@
 
 use std::future::Future;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
+use crate::announcement::Announcement;
 use crate::config::{Account, Channel, Network, Secret};
-use crate::irc::{Line, LineReader, Message, same_name};
+use crate::index::Pack;
+use crate::irc::{CaseMapping, Line, LineReader, Message, same_name};
 use crate::login::{self, Login, LoginRefused};
+use crate::not_stored;
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 const REGISTRATION_LIMIT: Duration = Duration::from_secs(60);
@@ -31,9 +34,10 @@ const REJOIN_MAX: Duration = Duration::from_secs(60 * 60);
 const NICKNAME_FALLBACKS: u8 = 9;
 
 /// Connects, registers and joins the channels, and does it again whenever the connection
-/// ends, until `stop` becomes true or loses its sender.
+/// ends, until `stop` becomes true or loses its sender. Announced packs go to `packs`.
 pub async fn stay_connected<S, F, Fut>(
     network: Network,
+    packs: mpsc::Sender<Pack>,
     connect: F,
     mut stop: watch::Receiver<bool>,
 ) where
@@ -45,7 +49,8 @@ pub async fn stay_connected<S, F, Fut>(
     loop {
         let mut registered = None;
         // `connect` is called here: borrowing it across the session would require `Sync`.
-        let ended = session(&network, connect(), &mut stop, &mut registered).await;
+        let connecting = connect();
+        let ended = session(&network, &packs, connecting, &mut stop, &mut registered).await;
         let Err(error) = ended else { return };
         if registered.is_some_and(|since: Instant| since.elapsed() >= STABLE_AFTER) {
             backoff.reset();
@@ -95,6 +100,7 @@ impl Backoff {
 /// One connection. Returns `Ok` only when stopped.
 async fn session<S>(
     network: &Network,
+    packs: &mpsc::Sender<Pack>,
     connecting: impl Future<Output = io::Result<S>>,
     stop: &mut watch::Receiver<bool>,
     registered: &mut Option<Instant>,
@@ -112,6 +118,8 @@ where
     let (reader, writer) = tokio::io::split(stream);
     let mut session = Session {
         network,
+        packs,
+        casemapping: CaseMapping::default(),
         lines: LineReader::new(reader),
         writer,
         nickname: network.nickname.clone(),
@@ -126,6 +134,9 @@ pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
 
 struct Session<'a, S> {
     network: &'a Network,
+    packs: &'a mpsc::Sender<Pack>,
+    /// How the server folds the case of nicknames.
+    casemapping: CaseMapping,
     lines: LineReader<ReadHalf<S>>,
     writer: WriteHalf<S>,
     /// The nickname the server knows us by.
@@ -286,6 +297,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     slot.lose(self.network, &format!("removed: {}", param(1)));
                 }
             }
+            "005" => self.support(message),
+            // Private messages and notices never count.
+            "PRIVMSG" if channels.find(param(0)).is_some() => self.announce(message),
             // An error naming a channel we asked for is a refusal.
             numeric if matches!(numeric.parse(), Ok(400..=599_u16)) => {
                 if let Some(slot) = channels.find(param(1))
@@ -296,6 +310,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Reads what the server says it supports.
+    fn support(&mut self, message: &Message) {
+        let mut tokens = message.params.iter().skip(1);
+        let Some(name) = tokens.find_map(|token| token.strip_prefix("CASEMAPPING=")) else {
+            return;
+        };
+        self.casemapping = CaseMapping::from_name(name).unwrap_or_else(|| {
+            let value = redact(self.network, name);
+            tracing::warn!(network = %self.network.name, ?value, "unknown case mapping");
+            CaseMapping::Ascii
+        });
+    }
+
+    /// Queues the pack a channel message announces, if it does.
+    fn announce(&self, message: &Message) {
+        let Some(bot) = message.prefix.as_deref().and_then(nickname) else {
+            return;
+        };
+        let text = message.params.last();
+        let Some(announcement) = text.and_then(|text| Announcement::parse(text)) else {
+            return;
+        };
+        let pack = Pack {
+            network: self.network.name.clone(),
+            bot: bot.to_owned(),
+            bot_key: self.casemapping.fold(bot),
+            announcement,
+            last_seen: SystemTime::now(),
+        };
+        // Waiting for room would stall the connection.
+        if let Err(error) = self.packs.try_send(pack) {
+            let reason = error.to_string();
+            not_stored(&error.into_inner(), &reason);
         }
     }
 
@@ -457,6 +507,15 @@ impl<'a> Channels<'a> {
             .iter_mut()
             .find(|slot| same_name(&slot.channel.name, name))
     }
+}
+
+/// The nickname of a full `nick!user@host` prefix.
+fn nickname(prefix: &str) -> Option<&str> {
+    let (nick, rest) = prefix.split_once('!')?;
+    let (user, host) = rest.split_once('@')?;
+    let empty = nick.is_empty() || user.is_empty() || host.is_empty();
+    let odd = nick.contains(|c: char| c.is_control() || c.is_whitespace());
+    (!empty && !odd).then_some(nick)
 }
 
 fn timed_out(what: &str) -> io::Error {

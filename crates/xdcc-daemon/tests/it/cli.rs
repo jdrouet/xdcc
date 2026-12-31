@@ -1,7 +1,9 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusqlite::Connection;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Child;
 use tokio::time::timeout;
@@ -56,6 +58,9 @@ fn prints_usage_for_an_unknown_option() {
 
 fn config_file(test: &str, content: &str) -> PathBuf {
     let dir = temp_dir("cli", test);
+    for name in ["xdcc.db", "xdcc.db-wal", "xdcc.db-shm"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
     let path = dir.join("xdcc.toml");
     fs::write(&path, content).unwrap();
     path
@@ -77,6 +82,8 @@ async fn network(name: &str, network_keys: &str, channel_keys: &str) -> (TcpList
 /// A daemon that is killed if the test fails.
 fn spawn(config: PathBuf, env: &[(&str, &str)]) -> Child {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_xdcc-daemon"))
+        // The default database is relative to the working directory.
+        .current_dir(config.parent().unwrap())
         .arg(config)
         .envs(env.iter().copied())
         .env_remove("XDCC_TEST_UNSET")
@@ -274,4 +281,184 @@ async fn a_refused_login_does_not_affect_the_other_networks() {
         !shown.contains("hunter2") && !shown.contains(payload),
         "{shown}"
     );
+}
+
+async fn announce(server: &mut FakeServer<TcpStream>, channel: &str, text: &str) {
+    server
+        .send(format!(":PackBot!p@host.example PRIVMSG {channel} :{text}"))
+        .await;
+}
+
+/// Returns once the daemon has read everything sent so far.
+async fn sync(server: &mut FakeServer<TcpStream>) {
+    server.send("PING sync").await;
+    server.expect("PONG sync").await;
+}
+
+async fn terminate(daemon: Child, servers: Vec<FakeServer<TcpStream>>) -> Output {
+    kill(&daemon, "-TERM");
+    for mut server in servers {
+        server.expect("QUIT").await;
+    }
+    let output = exit(daemon).await;
+    assert!(output.status.success(), "{output:?}");
+    output
+}
+
+// network, bot_key, number, bot, file_name, approximate_size.
+type Row = (String, String, u32, String, String, i64);
+
+/// The packs next to `config`, and when each was last seen.
+fn stored(config: &Path) -> (Vec<Row>, Vec<i64>) {
+    let database = Connection::open(config.with_file_name("xdcc.db")).unwrap();
+    let mut query = database
+        .prepare(
+            "SELECT network, bot_key, number, bot, file_name, approximate_size, last_seen
+             FROM packs ORDER BY network, bot_key, number",
+        )
+        .unwrap();
+    query
+        .query_map([], |row| {
+            let pack = (
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            );
+            Ok((pack, row.get::<_, i64>(6)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .unzip()
+}
+
+fn row(network: &str, number: u32, file_name: &str) -> Row {
+    (
+        network.to_owned(),
+        "packbot".to_owned(),
+        number,
+        "PackBot".to_owned(),
+        file_name.to_owned(),
+        1 << 20,
+    )
+}
+
+fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    since.as_secs().try_into().unwrap()
+}
+
+#[tokio::test]
+async fn keeps_the_packs_after_a_restart() {
+    let (alpha, alpha_config) = network("alpha", "", "").await;
+    let (beta, beta_config) = network("beta", "", "").await;
+    let config = config_file("restart", &(alpha_config + &beta_config));
+    let before = now();
+
+    let daemon = spawn(config.clone(), &[]);
+    let mut servers = vec![join(&alpha, "alpha").await, join(&beta, "beta").await];
+    for (server, name) in servers.iter_mut().zip(["alpha", "beta"]) {
+        announce(server, &format!("#{name}-one"), "#1 1x [1M] one.mkv").await;
+        announce(server, &format!("#{name}-two"), "#2 1x [1M] two.mkv").await;
+        sync(server).await;
+    }
+    terminate(daemon, servers).await;
+
+    let (rows, seen) = stored(&config);
+    assert_eq!(
+        rows,
+        [
+            row("alpha", 1, "one.mkv"),
+            row("alpha", 2, "two.mkv"),
+            row("beta", 1, "one.mkv"),
+            row("beta", 2, "two.mkv"),
+        ]
+    );
+    let after = now();
+    assert!(
+        seen.iter().all(|at| (before..=after).contains(at)),
+        "{seen:?}"
+    );
+
+    let daemon = spawn(config.clone(), &[]);
+    let mut servers = vec![join(&alpha, "alpha").await, join(&beta, "beta").await];
+    announce(&mut servers[0], "#alpha-two", "#1 1x [1M] one.mkv").await;
+    sync(&mut servers[0]).await;
+    terminate(daemon, servers).await;
+
+    let (rows_after, seen_after) = stored(&config);
+    assert_eq!(rows_after, rows);
+    assert!(seen_after[0] >= seen[0], "{seen:?} {seen_after:?}");
+    assert_eq!(seen_after[1..], seen[1..]);
+}
+
+#[tokio::test]
+async fn writes_every_received_pack_before_exit() {
+    let (listener, config) = network("alpha", "", "").await;
+    let config = config_file("every-pack", &config);
+    let daemon = spawn(config.clone(), &[]);
+    let mut server = join(&listener, "alpha").await;
+
+    for number in 1..=100 {
+        let text = format!("#{number} 1x [1M] file{number}.mkv");
+        announce(&mut server, "#alpha-one", &text).await;
+    }
+    sync(&mut server).await;
+    terminate(daemon, vec![server]).await;
+
+    let expected: Vec<_> = (1..=100)
+        .map(|number| row("alpha", number, &format!("file{number}.mkv")))
+        .collect();
+    assert_eq!(stored(&config).0, expected);
+}
+
+#[tokio::test]
+async fn keeps_its_connections_when_the_database_fails() {
+    let (listener, config) = network("alpha", "", "").await;
+    let config = config_file("dropped-table", &config);
+    let daemon = spawn(config.clone(), &[]);
+    let mut server = join(&listener, "alpha").await;
+    Connection::open(config.with_file_name("xdcc.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE packs")
+        .unwrap();
+
+    announce(&mut server, "#alpha-one", "#1 1x [1M] one.mkv").await;
+    sync(&mut server).await;
+    let output = terminate(daemon, vec![server]).await;
+
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("pack not stored"), "{log}");
+}
+
+#[tokio::test]
+async fn stops_when_the_database_is_locked() {
+    let (listener, config) = network("alpha", "", "").await;
+    let config = config_file("locked", &config);
+    let daemon = spawn(config.clone(), &[]);
+    let mut server = join(&listener, "alpha").await;
+    let database = Connection::open(config.with_file_name("xdcc.db")).unwrap();
+    database.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    announce(&mut server, "#alpha-one", "#1 1x [1M] one.mkv").await;
+    sync(&mut server).await;
+    let output = terminate(daemon, vec![server]).await;
+
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("packs still queued may be lost"), "{log}");
+}
+
+#[tokio::test]
+async fn stops_when_the_database_cannot_be_opened() {
+    let (_listener, config) = network("alpha", "", "").await;
+    let content = "database = \"missing/xdcc.db\"\n".to_owned() + &config;
+
+    let output = exit(spawn(config_file("unopened", &content), &[])).await;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let shown = String::from_utf8(output.stderr).unwrap();
+    assert!(shown.contains("missing/xdcc.db"), "{shown}");
 }

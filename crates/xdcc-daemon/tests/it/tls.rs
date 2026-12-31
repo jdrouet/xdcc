@@ -13,6 +13,7 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 use tokio_rustls::server::TlsStream;
 use xdcc_daemon::config::Config;
+use xdcc_daemon::index::Index;
 use xdcc_daemon::run;
 
 use crate::fake_server::{FakeServer, REAL_LIMIT, accept};
@@ -69,7 +70,8 @@ async fn start(
     .unwrap();
 
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(run(Config::load(&config).unwrap(), stopped));
+    let index = Index::open(&dir.join("xdcc.db")).unwrap();
+    let task = tokio::spawn(run(Config::load(&config).unwrap(), index, stopped));
     let acceptor = TlsAcceptor::from(Arc::new(server));
     let handshake = timeout(REAL_LIMIT, acceptor.accept(accept(&listener).await));
     let handshake = handshake.await.expect("no handshake");

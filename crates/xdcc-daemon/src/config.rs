@@ -15,6 +15,8 @@ use crate::irc::{InvalidLine, Line, same_name};
 
 #[derive(Debug)]
 pub struct Config {
+    /// Where the packs are kept.
+    pub database: PathBuf,
     pub networks: Vec<Network>,
 }
 
@@ -110,8 +112,14 @@ fn invalid(key: impl Into<String>, problem: impl Into<String>) -> ConfigError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(default = "default_database")]
+    database: PathBuf,
     #[serde(default)]
     networks: BTreeMap<String, RawNetwork>,
+}
+
+fn default_database() -> PathBuf {
+    PathBuf::from("xdcc.db")
 }
 
 #[derive(Deserialize)]
@@ -171,7 +179,10 @@ impl Config {
             .into_iter()
             .map(|(name, raw)| network(name, raw))
             .collect::<Result<_, _>>()?;
-        Ok(Self { networks })
+        Ok(Self {
+            database: raw.database,
+            networks,
+        })
     }
 }
 

@@ -6,6 +6,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use xdcc_daemon::config::Config;
+use xdcc_daemon::index::Index;
 
 fn main() -> io::Result<ExitCode> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -35,6 +36,13 @@ fn daemon(path: &Path) -> io::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
+    let index = match Index::open(&config.database) {
+        Ok(index) => index,
+        Err(error) => {
+            writeln!(io::stderr(), "{error}")?;
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_ansi(false)
@@ -44,7 +52,7 @@ fn daemon(path: &Path) -> io::Result<ExitCode> {
         .enable_io()
         .enable_time()
         .build()?;
-    let ended = runtime.block_on(until_signal(config));
+    let ended = runtime.block_on(until_signal(config, index));
     // A name lookup still running must not delay the exit.
     runtime.shutdown_background();
     match ended? {
@@ -56,12 +64,12 @@ fn daemon(path: &Path) -> io::Result<ExitCode> {
     }
 }
 
-async fn until_signal(config: Config) -> io::Result<Result<(), JoinError>> {
+async fn until_signal(config: Config, index: Index) -> io::Result<Result<(), JoinError>> {
     // Installed before connecting, so that no signal is missed.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (stop, stopped) = watch::channel(false);
-    let run = xdcc_daemon::run(config, stopped);
+    let run = xdcc_daemon::run(config, index, stopped);
     tokio::pin!(run);
     tokio::select! {
         ended = &mut run => return Ok(ended),
