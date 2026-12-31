@@ -85,7 +85,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - run: gh release edit "$GITHUB_REF_NAME" --draft=false
+      # GitHub marks a release it publishes as latest, even when it is an older version.
+      - run: |
+          published=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')
+          highest=$(printf '%s\n' "$published" "$GITHUB_REF_NAME" | sort -V | tail -n 1)
+          latest=false
+          if [ "$highest" = "$GITHUB_REF_NAME" ]; then latest=true; fi
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$latest"
   latest:
     needs: publish
     runs-on: ubuntu-24.04

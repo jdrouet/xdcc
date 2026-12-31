@@ -24,10 +24,12 @@ runs:
         name: program-${{ steps.save.outputs.arch }}
         path: dist/*.tar.gz
         if-no-files-found: error
+        overwrite: true
         retention-days: 7
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: image-${{ steps.save.outputs.arch }}
         path: image-${{ steps.save.outputs.arch }}.tar.gz
         if-no-files-found: error
+        overwrite: true
         retention-days: 7
