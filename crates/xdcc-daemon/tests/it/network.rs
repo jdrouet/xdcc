@@ -1,7 +1,6 @@
 use std::fmt::Write;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,13 +14,11 @@ use xdcc_daemon::config::{Config, Network};
 use xdcc_daemon::network::stay_connected;
 
 use crate::fake_server::FakeServer;
+use crate::temp_dir;
 
 /// A network with these channels and keys, and maybe a password.
 fn network(test: &str, password: Option<&str>, channels: &[(&str, Option<&str>)]) -> Network {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("network")
-        .join(test);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("network", test);
     let secret = |name: &str, value: &str| {
         let path = dir.join(name);
         fs::write(&path, value).unwrap();

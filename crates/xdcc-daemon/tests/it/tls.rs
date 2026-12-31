@@ -1,6 +1,5 @@
 use std::fs;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -17,6 +16,7 @@ use xdcc_daemon::config::Config;
 use xdcc_daemon::run;
 
 use crate::fake_server::{FakeServer, REAL_LIMIT, accept};
+use crate::temp_dir;
 
 struct Daemon {
     stop: watch::Sender<bool>,
@@ -49,10 +49,7 @@ async fn start(
         )
         .unwrap();
 
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("tls")
-        .join(test);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("tls", test);
     let ca_file = dir.join("ca.pem");
     fs::write(&ca_file, ca_pem).unwrap();
     let trust = match trusted {

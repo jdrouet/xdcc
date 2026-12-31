@@ -7,6 +7,7 @@ use tokio::process::Child;
 use tokio::time::timeout;
 
 use crate::fake_server::{FakeServer, REAL_LIMIT, accept};
+use crate::temp_dir;
 
 fn daemon(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xdcc-daemon"))
@@ -54,10 +55,7 @@ fn prints_usage_for_an_unknown_option() {
 }
 
 fn config_file(test: &str, content: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("cli")
-        .join(test);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("cli", test);
     let path = dir.join("xdcc.toml");
     fs::write(&path, content).unwrap();
     path

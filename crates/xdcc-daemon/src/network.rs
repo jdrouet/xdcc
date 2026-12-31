@@ -217,7 +217,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
             }
         }
         while let Some(channel) = channels.next_join(now) {
-            self.join(&channel.name, channel.key.as_ref()).await?;
+            let name = channel.name.as_str();
+            match &channel.key {
+                Some(key) => self.send("JOIN", &[name, key.expose()]).await?,
+                None => self.send("JOIN", &[name]).await?,
+            }
         }
         Ok(())
     }
@@ -284,13 +288,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         self.nickname.clone_from(&nickname);
         tracing::info!(network = %self.network.name, %nickname, "nickname taken, trying another");
         self.send("NICK", &[&nickname]).await
-    }
-
-    async fn join(&mut self, channel: &str, key: Option<&Secret>) -> io::Result<()> {
-        match key {
-            Some(key) => self.send("JOIN", &[channel, key.expose()]).await,
-            None => self.send("JOIN", &[channel]).await,
-        }
     }
 
     async fn pong(&mut self, ping: &Message) -> io::Result<()> {

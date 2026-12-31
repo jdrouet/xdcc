@@ -1,16 +1,8 @@
 use std::fs;
-use std::path::PathBuf;
 
 use xdcc_daemon::config::{Config, ConfigError};
 
-/// A directory of its own for each test.
-fn dir(test: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("config")
-        .join(test);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use crate::temp_dir;
 
 fn file(dir: &std::path::Path, name: &str, content: &str) -> String {
     let path = dir.join(name);
@@ -32,7 +24,7 @@ fn network(extra: &str, channel: &str) -> String {
 
 #[test]
 fn loads_two_networks_with_defaults() {
-    let dir = dir("defaults");
+    let dir = temp_dir("config", "defaults");
     let content = network("", "")
         + "[networks.beta]\nhost = \"127.0.0.1\"\nnickname = \"[finder]-2\"\ntls = false\n\
            [[networks.beta.channels]]\nname = \"&one\"\n\
@@ -60,7 +52,7 @@ fn loads_two_networks_with_defaults() {
 
 #[test]
 fn names_the_problem() {
-    let dir = dir("problems");
+    let dir = temp_dir("config", "problems");
     let empty = file(&dir, "empty", "\n");
     let spaced = file(&dir, "spaced", "a b\n");
     let text = file(&dir, "text.pem", "not a certificate\n");
@@ -186,7 +178,7 @@ fn names_the_problem() {
 
 #[test]
 fn reads_a_secret_from_a_file_without_its_newline() {
-    let dir = dir("newline");
+    let dir = temp_dir("config", "newline");
     let password = file(&dir, "password", "pass word\r\n");
     let key = file(&dir, "key", "sesame\n");
 
@@ -207,7 +199,7 @@ fn reads_a_secret_from_a_file_without_its_newline() {
 
 #[test]
 fn refuses_a_secret_with_a_line_break() {
-    let dir = dir("line-break");
+    let dir = temp_dir("config", "line-break");
     let secret = file(&dir, "secret", "one\ntwo\n");
     let source = format!("password_file = {secret:?}");
 
@@ -227,7 +219,7 @@ fn refuses_a_secret_with_a_line_break() {
 
 #[test]
 fn errors_and_debug_never_show_a_secret() {
-    let dir = dir("leaks");
+    let dir = temp_dir("config", "leaks");
     let secret = file(&dir, "secret", "hunter2\n");
     let spaced = file(&dir, "spaced", "hunter2 hunter2\n");
 
