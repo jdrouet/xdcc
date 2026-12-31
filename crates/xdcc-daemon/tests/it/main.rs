@@ -4,3 +4,12 @@ mod fake_server;
 mod irc;
 mod network;
 mod tls;
+
+/// A directory of its own for each test.
+fn temp_dir(group: &str, test: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(group)
+        .join(test);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
