@@ -92,7 +92,6 @@ wait_for runs
 test "$(program)" = /usr/bin/xdcc-daemon
 test "$(fingerprint $config)" = "$config_before"
 
-# Update.
 pid=$(property MainPID)
 before=$(fingerprint $config)
 inode=$(sudo stat -c %i $db)
@@ -103,7 +102,6 @@ test "$(dpkg-query -W -f='${Version}' xdcc-daemon)" = "$(dpkg-deb -f "$deb" Vers
 test "$(fingerprint $config)" = "$before"
 test "$(sudo stat -c %i $db)" = "$inode"
 
-# Remove.
 sudo apt-get remove -y xdcc-daemon
 test "$(property ActiveState)" = inactive
 test ! -e /usr/bin/xdcc-daemon
