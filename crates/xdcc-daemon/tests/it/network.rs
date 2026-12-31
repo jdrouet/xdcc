@@ -463,3 +463,114 @@ async fn a_flooding_server_does_not_starve_joins_or_stop() {
     stop.send(true).unwrap();
     server.expect_while_flooding("QUIT").await;
 }
+
+async fn refuse_nickname(server: &mut FakeServer<DuplexStream>, numeric: &str) {
+    server
+        .send(format!(
+            ":irc.example {numeric} * finder :Nickname is already in use"
+        ))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn uses_another_nickname_when_taken() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (mut server, _stop, _task) = start(one_channel("taken")).await;
+    register(&mut server).await;
+
+    for (numeric, nickname) in [("433", "finder1"), ("436", "finder2"), ("437", "finder3")] {
+        refuse_nickname(&mut server, numeric).await;
+        server.expect(&format!("NICK {nickname}")).await;
+    }
+    server.welcome("finder3").await;
+    server.expect("JOIN #one").await;
+    // Once registered, this is about a channel.
+    server
+        .send(":irc.example 437 finder3 #one :Channel is temporarily unavailable")
+        .await;
+    server.send("PING :next").await;
+    server.expect("PONG next").await;
+
+    let log = log.0.lock().unwrap();
+    assert!(log.contains(r#"nickname="finder3""#), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_nicknames_fit_in_nine_characters() {
+    let mut network = one_channel("long-nickname");
+    network.nickname = "abcdefghijkl".to_owned();
+    let (mut server, _stop, _task) = start(network).await;
+    server.expect("NICK abcdefghijkl").await;
+    server.expect("USER abcdefghijkl 0 * abcdefghijkl").await;
+    let connected = Instant::now();
+
+    refuse_nickname(&mut server, "433").await;
+    server.expect("NICK abcdefgh1").await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    refuse_nickname(&mut server, "433").await;
+    server.expect("NICK abcdefgh2").await;
+
+    // Trying again does not give the registration more time.
+    server.expect_close().await;
+    assert_eq!(connected.elapsed(), Duration::from_secs(60));
+}
+
+#[tokio::test(start_paused = true)]
+async fn backs_off_when_every_nickname_is_taken() {
+    let (mut connections, _stop, _task) = listen(one_channel("all-taken"), 1024);
+    let mut server = connections.accept().await;
+    register(&mut server).await;
+
+    for attempt in 1..=9 {
+        refuse_nickname(&mut server, "433").await;
+        server.expect(&format!("NICK finder{attempt}")).await;
+    }
+    refuse_nickname(&mut server, "433").await;
+    server.expect_close().await;
+
+    let mut server = accept_after(&mut connections, 10).await;
+    register(&mut server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn tries_the_configured_nickname_again_after_a_reconnect() {
+    let (mut connections, _stop, _task) = listen(one_channel("again"), 1024);
+    let mut server = connections.accept().await;
+    register(&mut server).await;
+    refuse_nickname(&mut server, "433").await;
+    server.expect("NICK finder1").await;
+    server.welcome("finder1").await;
+    server.expect("JOIN #one").await;
+    drop(server);
+
+    let mut server = accept_after(&mut connections, 10).await;
+
+    register(&mut server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn backs_off_when_the_password_is_refused() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let network = network("refused", Some("hunter2"), &[("#one", None)]);
+    let (mut connections, _stop, _task) = listen(network, 1024);
+    let mut server = connections.accept().await;
+
+    for seconds in [10, 20] {
+        server.expect("PASS hunter2").await;
+        register(&mut server).await;
+        server
+            .send(":irc.example 464 finder :Password hunter2 is incorrect")
+            .await;
+        server.expect_close().await;
+        server = accept_after(&mut connections, seconds).await;
+    }
+
+    let log = log.0.lock().unwrap();
+    assert!(
+        log.contains(r#"reason="464: Password <redacted> is incorrect""#),
+        "{log}"
+    );
+    assert!(!log.contains("hunter2"), "{log}");
+}
