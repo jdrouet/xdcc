@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
@@ -18,6 +19,14 @@ pub struct Config {
     /// Where the packs are kept.
     pub database: PathBuf,
     pub networks: Vec<Network>,
+    /// `None` when the web UI is off.
+    pub web: Option<Web>,
+}
+
+#[derive(Debug)]
+pub struct Web {
+    pub listen: SocketAddr,
+    pub token: Secret,
 }
 
 #[derive(Debug)]
@@ -116,10 +125,19 @@ struct RawConfig {
     database: PathBuf,
     #[serde(default)]
     networks: BTreeMap<String, RawNetwork>,
+    web: Option<RawWeb>,
 }
 
 fn default_database() -> PathBuf {
     PathBuf::from("xdcc.db")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWeb {
+    listen: Option<String>,
+    token_env: Option<String>,
+    token_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +200,7 @@ impl Config {
         Ok(Self {
             database: raw.database,
             networks,
+            web: raw.web.map(web).transpose()?,
         })
     }
 }
@@ -205,6 +224,28 @@ fn syntax(text: &str, error: &toml::de::Error) -> ConfigError {
         message = format!("{head}{expected}");
     }
     ConfigError::Syntax { line, message }
+}
+
+fn web(raw: RawWeb) -> Result<Web, ConfigError> {
+    let listen = match raw.listen {
+        Some(listen) => listen
+            .parse()
+            .map_err(|_| invalid("web.listen", "not an IP address and a port"))?,
+        None => SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+    };
+    let token = secret("web.token", raw.token_env, raw.token_file)?
+        .ok_or_else(|| invalid("web.token", "no token configured"))?;
+    // What a browser can send in a header.
+    if !token.expose().bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid(
+            "web.token",
+            "must only contain ASCII letters, digits and punctuation",
+        ));
+    }
+    if !(16..=256).contains(&token.expose().len()) {
+        return Err(invalid("web.token", "must be 16 to 256 characters long"));
+    }
+    Ok(Web { listen, token })
 }
 
 fn network(name: String, raw: RawNetwork) -> Result<Network, ConfigError> {

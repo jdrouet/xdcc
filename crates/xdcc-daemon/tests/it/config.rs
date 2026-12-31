@@ -444,6 +444,16 @@ fn errors_and_debug_never_show_a_secret() {
         "",
         &format!("{source}\nallow_plaintext = true"),
     ));
+    for mistake in [
+        "token = \"hunter2\"",
+        "token_env = \"hunter2\"",
+        "token_file = \"/nowhere/hunter2\"",
+        "listen = \"hunter2\"",
+    ] {
+        contents.push(with_web(mistake));
+    }
+    contents.push(with_web(&format!("token_file = {secret:?}")));
+    contents.push(with_web(&format!("token_file = {spaced:?}")));
     contents.push(network("account = \"hunter2\"", ""));
     contents.push("networks = \"hunter2\"".to_owned());
     contents.push("[networks]\nalpha = \"hunter2\"".to_owned());
@@ -452,5 +462,86 @@ fn errors_and_debug_never_show_a_secret() {
         let error = load(&dir, &content).unwrap_err();
         let shown = format!("{error} {error:?}");
         assert!(!shown.contains("hunter2"), "{shown} for {content}");
+    }
+}
+
+/// A valid network and a web table holding `web`.
+fn with_web(web: &str) -> String {
+    network("", "") + &format!("[web]\n{web}\n")
+}
+
+#[test]
+fn leaves_the_web_ui_off_without_its_table() {
+    let dir = temp_dir("config", "web-off");
+
+    assert!(load(&dir, &network("", "")).unwrap().web.is_none());
+}
+
+#[test]
+fn loads_the_web_table() {
+    let dir = temp_dir("config", "web");
+    let token = file(&dir, "token", "made-up-token-16\n");
+    let source = format!("token_file = {token:?}");
+
+    for (extra, listen) in [
+        ("", "127.0.0.1:8080"),
+        ("listen = \"[::1]:0\"", "[::1]:0"),
+        ("listen = \"0.0.0.0:80\"", "0.0.0.0:80"),
+    ] {
+        let config = load(&dir, &with_web(&format!("{source}\n{extra}"))).unwrap();
+
+        let web = config.web.as_ref().unwrap();
+        assert_eq!(web.listen, listen.parse().unwrap());
+        assert_eq!(web.token.expose(), "made-up-token-16");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("made-up-token-16"), "{debug}");
+    }
+
+    let longest = file(&dir, "longest", &"~".repeat(256));
+    load(&dir, &with_web(&format!("token_file = {longest:?}"))).unwrap();
+}
+
+#[test]
+fn names_the_problem_of_the_web_table() {
+    let dir = temp_dir("config", "web-problems");
+    let token = |name: &str, content: &str| {
+        let path = file(&dir, name, content);
+        format!("token_file = {path:?}")
+    };
+    let good = token("good", "made-up-token-16");
+    let length = "web.token: must be 16 to 256 characters long";
+    let characters = "web.token: must only contain ASCII letters, digits and punctuation";
+
+    for (web, expected) in [
+        (String::new(), "web.token: no token configured"),
+        (
+            format!("token_env = \"A\"\n{good}"),
+            "web.token: both web.token_env and web.token_file are set",
+        ),
+        (
+            "token_env = \"XDCC_TEST_NEVER_SET\"".to_owned(),
+            "web.token_env: environment variable is not set",
+        ),
+        (token("empty", "\n"), "web.token_file: the secret is empty"),
+        (token("short", &"x".repeat(15)), length),
+        (token("long", &"x".repeat(257)), length),
+        (token("space", "made-up token 16"), characters),
+        (token("accent", "made-up-tok\u{e9}n-16"), characters),
+        (
+            format!("{good}\nlisten = \"localhost:8080\""),
+            "web.listen: not an IP address and a port",
+        ),
+        (
+            format!("{good}\nlisten = \"127.0.0.1\""),
+            "web.listen: not an IP address and a port",
+        ),
+        (
+            format!("{good}\ncolour = 1"),
+            "line 10: unknown field, expected one of `listen`",
+        ),
+    ] {
+        let content = with_web(&web);
+        let error = load(&dir, &content).unwrap_err().to_string();
+        assert!(error.starts_with(expected), "{error:?} for {content}");
     }
 }
