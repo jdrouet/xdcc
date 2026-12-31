@@ -2,10 +2,8 @@ use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> std::io::Result<ExitCode> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--version")
-    {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "--version") {
         writeln!(
             std::io::stdout(),
             "{} {}",
