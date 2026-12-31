@@ -31,7 +31,7 @@ key_file = "made-up-private.key"
 
 Each `[networks.NAME]` needs at least one channel. Unknown keys are refused. The optional `[web]` table turns on the [web UI](#web-ui).
 
-`database` is the file of the [index](#index). It is optional and defaults to `xdcc.db`. A relative path is relative to the working directory, not to the configuration file. The key must come before the first `[networks...]` table. The daemon creates the file, but its directory must exist.
+`database` is the file of the [index](#index). It is optional and defaults to `xdcc.db`. A relative path is relative to the working directory, not to the configuration file. The key must come before the first table, such as `[web]` or `[networks...]`. The daemon creates the file, but its directory must exist.
 
 | Network key | Default | Meaning |
 | --- | --- | --- |
