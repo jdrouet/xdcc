@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::config::{Network, Secret};
 use crate::irc::{Line, LineReader, Message};
@@ -15,12 +15,18 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 const REGISTRATION_LIMIT: Duration = Duration::from_secs(60);
 const WRITE_LIMIT: Duration = Duration::from_secs(10);
 const QUIT_LIMIT: Duration = Duration::from_secs(2);
+const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+const PING_LIMIT: Duration = Duration::from_secs(30);
+const RECONNECT_FIRST: Duration = Duration::from_secs(10);
+const RECONNECT_MAX: Duration = Duration::from_secs(10 * 60);
+// A shorter session does not count as a success.
+const STABLE_AFTER: Duration = Duration::from_secs(10 * 60);
 // Servers disconnect clients that send too much at once.
 const JOIN_BURST: usize = 4;
 const JOIN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Connects, registers and joins the channels, until the connection ends or `stop`
-/// becomes true or loses its sender.
+/// Connects, registers and joins the channels, and does it again whenever the connection
+/// ends, until `stop` becomes true or loses its sender.
 pub async fn stay_connected<S, F, Fut>(
     network: Network,
     connect: F,
@@ -30,26 +36,66 @@ pub async fn stay_connected<S, F, Fut>(
     Fut: Future<Output = io::Result<S>>,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Err(error) = session(&network, connect, &mut stop).await {
+    let mut backoff = Backoff::new(RECONNECT_FIRST, RECONNECT_MAX);
+    loop {
+        let mut registered = None;
+        // `connect` is called here: borrowing it across the session would require `Sync`.
+        let ended = session(&network, connect(), &mut stop, &mut registered).await;
+        let Err(error) = ended else { return };
+        if registered.is_some_and(|since: Instant| since.elapsed() >= STABLE_AFTER) {
+            backoff.reset();
+        }
+        let delay = backoff.next_delay();
         let reason = redact(&network, &error.to_string());
-        tracing::warn!(network = %network.name, ?reason, "disconnected");
+        tracing::warn!(network = %network.name, ?reason, ?delay, "disconnected");
+        tokio::select! {
+            () = stopped(&mut stop) => return,
+            () = sleep(delay) => {}
+        }
     }
 }
 
-async fn session<S, F, Fut>(
+/// A delay that doubles after each failure, up to a maximum.
+struct Backoff {
+    first: Duration,
+    max: Duration,
+    failures: u32,
+}
+
+impl Backoff {
+    fn new(first: Duration, max: Duration) -> Self {
+        Self {
+            first,
+            max,
+            failures: 0,
+        }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let factor = 1_u32.checked_shl(self.failures).unwrap_or(u32::MAX);
+        self.failures = self.failures.saturating_add(1);
+        self.first.saturating_mul(factor).min(self.max)
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// One connection. Returns `Ok` only when stopped.
+async fn session<S>(
     network: &Network,
-    connect: F,
+    connecting: impl Future<Output = io::Result<S>>,
     stop: &mut watch::Receiver<bool>,
+    registered: &mut Option<Instant>,
 ) -> io::Result<()>
 where
-    F: Fn() -> Fut,
-    Fut: Future<Output = io::Result<S>>,
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let stream = tokio::select! {
         biased;
         () = stopped(stop) => return Ok(()),
-        stream = timeout(CONNECT_LIMIT, connect()) => {
+        stream = timeout(CONNECT_LIMIT, connecting) => {
             stream.map_err(|_| timed_out("connection timed out"))??
         }
     };
@@ -59,7 +105,7 @@ where
         lines: LineReader::new(reader),
         writer,
     };
-    session.run(stop).await
+    session.run(stop, registered).await
 }
 
 // Not inlined: the guard `wait_for` returns would make the session future not `Send`.
@@ -75,30 +121,59 @@ struct Session<'a, S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
     // A write is never cancelled, so `QUIT` cannot follow half a line.
-    async fn run(&mut self, stop: &mut watch::Receiver<bool>) -> io::Result<()> {
+    async fn run(
+        &mut self,
+        stop: &mut watch::Receiver<bool>,
+        registered: &mut Option<Instant>,
+    ) -> io::Result<()> {
         self.register().await?;
-        let deadline = Instant::now() + REGISTRATION_LIMIT;
-        let mut registered = false;
+        // For the welcome at first, then for the next line of the server.
+        let mut deadline = Instant::now() + REGISTRATION_LIMIT;
+        let mut pinged = false;
         let mut channels = self.network.channels.iter();
         let mut next_join = Instant::now();
         loop {
+            // Reading comes last, so that a flooding server cannot starve the rest.
             tokio::select! {
+                biased;
                 () = stopped(stop) => {
                     // The server may be gone already: nothing to report.
                     let _ = timeout(QUIT_LIMIT, self.quit()).await;
                     return Ok(());
                 }
+                () = sleep_until(deadline) => {
+                    if registered.is_none() {
+                        return Err(timed_out("registration timed out"));
+                    }
+                    if pinged {
+                        return Err(timed_out("the server went silent"));
+                    }
+                    self.send("PING", &["alive"]).await?;
+                    pinged = true;
+                    deadline = Instant::now() + PING_LIMIT;
+                }
+                () = sleep_until(next_join), if registered.is_some() && channels.len() > 0 => {
+                    if let Some(channel) = channels.next() {
+                        self.join(channel.name.as_str(), channel.key.as_ref()).await?;
+                    }
+                    next_join += JOIN_INTERVAL;
+                }
                 line = self.lines.next() => {
                     let line = line?.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed")
                     })?;
+                    if registered.is_some() {
+                        deadline = Instant::now() + SILENCE_LIMIT;
+                        pinged = false;
+                    }
                     let Some(message) = Message::parse(&line) else {
                         continue;
                     };
                     match message.command.as_str() {
                         "PING" => self.pong(&message).await?,
-                        "001" if !registered => {
-                            registered = true;
+                        "001" if registered.is_none() => {
+                            *registered = Some(Instant::now());
+                            deadline = Instant::now() + SILENCE_LIMIT;
                             for channel in channels.by_ref().take(JOIN_BURST) {
                                 self.join(channel.name.as_str(), channel.key.as_ref()).await?;
                             }
@@ -113,15 +188,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                         }
                         _ => {}
                     }
-                }
-                () = sleep_until(deadline), if !registered => {
-                    return Err(timed_out("registration timed out"));
-                }
-                () = sleep_until(next_join), if registered && channels.len() > 0 => {
-                    if let Some(channel) = channels.next() {
-                        self.join(channel.name.as_str(), channel.key.as_ref()).await?;
-                    }
-                    next_join += JOIN_INTERVAL;
                 }
             }
         }
@@ -200,4 +266,20 @@ fn redact(network: &Network, text: &str) -> String {
     secrets.iter().fold(text.to_owned(), |text, secret| {
         text.replace(secret, "<redacted>")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_stays_at_its_maximum_however_many_failures() {
+        let mut backoff = Backoff::new(RECONNECT_FIRST, RECONNECT_MAX);
+        backoff.failures = u32::MAX - 1;
+
+        assert_eq!(backoff.next_delay(), RECONNECT_MAX);
+        assert_eq!(backoff.next_delay(), RECONNECT_MAX);
+        backoff.failures = 31;
+        assert_eq!(backoff.next_delay(), RECONNECT_MAX);
+    }
 }
