@@ -163,6 +163,91 @@ The daemon recovers on its own:
 
 It sends at most 4 `JOIN` at once, then one every 2 seconds.
 
+### systemd
+
+You need a Linux server on 64-bit Intel/AMD or ARM, with systemd 235 or later. Before systemd 245, some sandboxing options are ignored with `Unknown lvalue` warnings, so the protection is weaker. The program is statically linked: it needs no particular libc.
+
+Tested on 64-bit ARM:
+
+- as a systemd service: Debian 12,
+- program only: Debian 11 and 13, Ubuntu 20.04, Rocky Linux 8 and 9, Fedora 45, Alpine 3.18.
+
+**Download** the archive, check it and extract it:
+
+```sh
+url=https://github.com/jdrouet/xdcc/releases/latest/download
+curl -fLO "$url/xdcc-daemon-$(uname -m).tar.gz"
+curl -fLO "$url/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "xdcc-daemon-$(uname -m).tar.gz"
+```
+
+**Create the user** of the service:
+
+```sh
+sudo useradd --system --user-group --no-create-home --home-dir /var/lib/xdcc --shell /usr/sbin/nologin xdcc
+```
+
+**Install.** Write `xdcc.toml` in the current directory (see [Configuration](#configuration)), then:
+
+```sh
+sudo install xdcc-daemon/xdcc-daemon /usr/local/bin/
+sudo install -d -g xdcc -m 750 /etc/xdcc
+sudo install -g xdcc -m 640 xdcc.toml /etc/xdcc/xdcc.toml
+sudo install -m 600 /dev/null /etc/xdcc/xdcc.env
+sudo install -m 644 xdcc-daemon/xdcc-daemon.service /etc/systemd/system/
+```
+
+The `*_env` keys read variables from `/etc/xdcc/xdcc.env`. Edit it with `sudoedit`, one `NAME='value'` per line. The single quotes keep spaces, `"`, `$` and `\` as they are. The file may stay empty. systemd reads it, so only root needs access.
+
+A `*_file` or `ca_file` key needs an absolute path to a file that the group `xdcc` can read:
+
+```sh
+sudo install -g xdcc -m 640 made-up-private.key /etc/xdcc/
+```
+
+**Start** the service, now and at each boot:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now xdcc-daemon
+```
+
+**Logs.**
+
+```sh
+sudo journalctl -u xdcc-daemon -f
+```
+
+A working setup shows lines like these:
+
+```text
+Dec 31 15:16:55 d06025bd9eeb xdcc-daemon[122]: 2026-12-31T15:16:55.836156Z  INFO xdcc_daemon::network: registered network=example nickname="finder"
+Dec 31 15:16:55 d06025bd9eeb xdcc-daemon[122]: 2026-12-31T15:16:55.836274Z  INFO xdcc_daemon::network: joined network=example channel=#made-up
+Dec 31 15:16:55 d06025bd9eeb xdcc-daemon[122]: 2026-12-31T15:16:55.836384Z  INFO xdcc_daemon::network: joined network=example channel=#made-up-private
+```
+
+A configuration error stops the daemon, and systemd starts it again every 10 seconds. The journal says what is wrong.
+
+**Database.** Leave `database` out, or keep it relative: the index is then `/var/lib/xdcc/xdcc.db`. To read it, with `sqlite3` 3.37 or later:
+
+```sh
+sudo -u xdcc sqlite3 /var/lib/xdcc/xdcc.db "SELECT network, bot, number, file_name FROM packs ORDER BY last_seen DESC LIMIT 20"
+```
+
+The `xdcc.db-wal` and `xdcc.db-shm` files next to it belong with it.
+
+**Crashes.** systemd restarts the daemon after 10 seconds.
+
+**Update.** Download and extract the new archive as above, then:
+
+```sh
+sudo install xdcc-daemon/xdcc-daemon /usr/local/bin/
+sudo install -m 644 xdcc-daemon/xdcc-daemon.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart xdcc-daemon
+```
+
 ### Docker
 
 The image `ghcr.io/jdrouet/xdcc` runs on 64-bit Intel/AMD and ARM. Here is a `compose.yaml`:
@@ -216,6 +301,16 @@ sqlite3 copy/xdcc.db "SELECT network, bot, number, file_name FROM packs ORDER BY
 
 **Tags.** `X.Y.Z` is one version, `latest` is the last release published. An older version refuses a database whose schema a newer one has upgraded.
 
+## Licenses
+
+The licenses of the code linked into the program are in `licenses/` in the archive, and in `/usr/share/doc/xdcc-daemon/` in the image. SQLite is in the public domain. To copy them out of the image:
+
+```sh
+id=$(docker create ghcr.io/jdrouet/xdcc)
+docker cp "$id:/usr/share/doc/xdcc-daemon" .
+docker rm "$id"
+```
+
 ## Contributing
 
 Install [rustup](https://rustup.rs), [cargo-nextest](https://nexte.st) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), then run the gate from [AGENTS.md](AGENTS.md#gate).
@@ -230,4 +325,4 @@ To test the Docker image, you need Docker with host networking:
 docker build -t xdcc . && cargo test -p xdcc-daemon --test it -- --ignored
 ```
 
-To release, change the version in `crates/xdcc-daemon/Cargo.toml` and `Cargo.lock`, merge, then push the tag `vX.Y.Z`.
+To release, change the version in `crates/xdcc-daemon/Cargo.toml` and `Cargo.lock`, merge, then push the tag `vX.Y.Z`. The tag publishes the image, and a GitHub release with the programs and their checksums. If a job fails, you can safely re-run the failed jobs within 7 days.
