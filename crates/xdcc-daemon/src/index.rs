@@ -5,11 +5,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::announcement::Announcement;
 
-const MIGRATIONS: [&str; 1] = [include_str!("../migrations/0001_packs.sql")];
+const MIGRATIONS: [&str; 2] = [
+    include_str!("../migrations/0001_packs.sql"),
+    include_str!("../migrations/0002_pack_words.sql"),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pack {
@@ -38,6 +42,20 @@ impl Index {
             source,
         };
         let mut database = Connection::open(&path).map_err(failed)?;
+        // The migrations and the triggers of packs call it.
+        database
+            .create_scalar_function(
+                "search_words",
+                1,
+                FunctionFlags::SQLITE_UTF8
+                    | FunctionFlags::SQLITE_DETERMINISTIC
+                    | FunctionFlags::SQLITE_INNOCUOUS,
+                |context| {
+                    let text: String = context.get(0)?;
+                    Ok(words(&text).collect::<Vec<_>>().join(" "))
+                },
+            )
+            .map_err(failed)?;
         database
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(failed)?;
@@ -91,6 +109,13 @@ impl Index {
         )?;
         Ok(())
     }
+}
+
+/// The words of a file name, as they are indexed and searched.
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
+    // Combining accents stay in their word.
+    text.split(|c: char| !(c.is_alphanumeric() || ('\u{300}'..='\u{36F}').contains(&c)))
+        .filter(|word| !word.is_empty())
 }
 
 /// Why the database cannot be used.

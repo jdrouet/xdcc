@@ -72,6 +72,27 @@ fn row(network: &str, bot: &str, number: u32, file_name: &str, size: i64, seen: 
     )
 }
 
+/// The number and file name of the packs that have the word.
+fn matching(path: &Path, word: &str) -> Vec<(u32, String)> {
+    let database = Connection::open(path).unwrap();
+    let mut query = database
+        .prepare(
+            "SELECT packs.number, packs.file_name
+             FROM pack_words JOIN packs ON packs.id = pack_words.rowid
+             WHERE pack_words MATCH ?1 ORDER BY packs.number",
+        )
+        .unwrap();
+    query
+        .query_map([word], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn found(number: u32, file_name: &str) -> (u32, String) {
+    (number, file_name.to_owned())
+}
+
 #[test]
 fn stores_a_pack() {
     fn assert_send<T: Send>() {}
@@ -207,7 +228,7 @@ fn refuses_a_database_it_cannot_use() {
     assert!(matches!(error, IndexError::Database { .. }));
     assert!(message.contains("not a database"), "{message}");
 
-    for version in [2, -1] {
+    for version in [3, -1] {
         let path = fresh("refused");
         Connection::open(&path)
             .unwrap()
@@ -240,4 +261,100 @@ fn refuses_a_read_only_database() {
     set_mode(0o644);
 
     assert!(matches!(opened, Err(IndexError::Database { .. })));
+}
+
+#[test]
+fn makes_the_packs_of_an_older_database_searchable() {
+    let path = fresh("upgraded");
+    let database = Connection::open(&path).unwrap();
+    database
+        .execute_batch(include_str!("../../migrations/0001_packs.sql"))
+        .unwrap();
+    database
+        .execute_batch(
+            "INSERT INTO packs VALUES
+                 ('made-up', 'packbot', 1, 'PackBot', 'Old_Caf\u{e9}.S01[x].mkv', 1024, 100),
+                 ('other', 'packbot', 2, 'PackBot', 'Cre\u{300}me-brulee.mkv', 2048, 200);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    drop(database);
+    let before = rows(&path);
+
+    record(&path, &[]);
+
+    assert_eq!(rows(&path), before);
+    for word in ["old", "cafe", "s01", "x"] {
+        assert_eq!(
+            matching(&path, word),
+            [found(1, "Old_Caf\u{e9}.S01[x].mkv")],
+            "{word}"
+        );
+    }
+    assert_eq!(
+        matching(&path, "creme"),
+        [found(2, "Cre\u{300}me-brulee.mkv")]
+    );
+}
+
+#[test]
+fn a_reused_number_replaces_the_words() {
+    let path = fresh("words_reused");
+    record(
+        &path,
+        &[
+            pack("made-up", "PackBot", "#1 1x [1K] first.mkv", 100),
+            pack("made-up", "PackBot", "#1 1x [2K] second.mkv", 200),
+        ],
+    );
+
+    assert_eq!(matching(&path, "first"), []);
+    assert_eq!(matching(&path, "second"), [found(1, "second.mkv")]);
+}
+
+#[test]
+fn a_repeated_announcement_leaves_the_words() {
+    let path = fresh("words_repeated");
+    let text = "#1 1x [1K] a.mkv";
+    // Any write to the word index changes its blocks.
+    let blocks = || -> Vec<(i64, Vec<u8>)> {
+        let database = Connection::open(&path).unwrap();
+        let mut query = database
+            .prepare("SELECT id, block FROM pack_words_data ORDER BY id")
+            .unwrap();
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    record(&path, &[pack("made-up", "PackBot", text, 100)]);
+    let before = blocks();
+
+    record(&path, &[pack("made-up", "PackBot", text, 200)]);
+
+    assert_eq!(blocks(), before);
+    assert_eq!(matching(&path, "a"), [found(1, "a.mkv")]);
+}
+
+#[test]
+fn the_words_follow_their_pack_through_a_vacuum() {
+    let path = fresh("words_vacuum");
+    record(
+        &path,
+        &[
+            pack("made-up", "PackBot", "#1 1x [1K] first.mkv", 100),
+            pack("made-up", "PackBot", "#2 1x [1K] second.mkv", 100),
+            pack("made-up", "PackBot", "#3 1x [1K] third.mkv", 100),
+        ],
+    );
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM packs WHERE number = 1; VACUUM;")
+        .unwrap();
+
+    assert_eq!(matching(&path, "first"), []);
+    assert_eq!(matching(&path, "second"), [found(2, "second.mkv")]);
+    assert_eq!(matching(&path, "third"), [found(3, "third.mkv")]);
 }
