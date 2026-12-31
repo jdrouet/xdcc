@@ -1,3 +1,4 @@
+mod announcement;
 mod cli;
 mod config;
 mod fake_server;
