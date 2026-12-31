@@ -1,13 +1,18 @@
 name: Build
-description: Builds and checks the image and the program of the runner's architecture, then uploads both.
+description: Builds and checks the image, the program and the Debian package of the runner's architecture, then uploads them.
 runs:
   using: composite
   steps:
     - run: rustup toolchain install
       shell: bash
+    # Built from source: install-action has no arm64 build of it.
+    - run: cargo install cargo-deb --version 3.8.0 --locked
+      shell: bash
     - run: docker build -t xdcc .
       shell: bash
     - run: docker build --target archive --output dist .
+      shell: bash
+    - run: bash packaging/deb/build.sh dist/*.tar.gz "dist/xdcc-daemon_$(dpkg --print-architecture).deb"
       shell: bash
     - run: cargo test -p xdcc-daemon --test it -- --ignored
       shell: bash
@@ -22,7 +27,9 @@ runs:
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: program-${{ steps.save.outputs.arch }}
-        path: dist/*.tar.gz
+        path: |
+          dist/*.tar.gz
+          dist/*.deb
         if-no-files-found: error
         overwrite: true
         retention-days: 7
