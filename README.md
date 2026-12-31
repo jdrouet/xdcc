@@ -7,7 +7,7 @@ Tools to find files offered by bots on IRC and download them:
 - a daemon that stays connected to several IRC networks and channels, and indexes the announced packs in SQLite,
 - a web UI to search the index and download packs through the browser. The server keeps no copy of the files.
 
-So far the daemon connects to the configured networks, joins the channels and stays there. It indexes nothing and has no web UI yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
+So far the daemon connects to the configured networks, logs in to your accounts, joins the channels and stays there. It indexes nothing and has no web UI yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
 
 ## Configuration
 
@@ -34,9 +34,10 @@ Each `[networks.NAME]` needs at least one channel. Unknown keys are refused.
 | `host` | required | Host name or IP address |
 | `nickname` | required | At most 30 characters: letters, digits, `-` and ``[]\`_^{\|}``, not starting with a digit or `-` |
 | `port` | `6697`, or `6667` without TLS | Port |
-| `tls` | `true` | `false` connects in plaintext, which also sends the password and keys in clear |
+| `tls` | `true` | `false` connects in plaintext, which also sends the password and keys in clear. An [account](#account-login) password then needs `allow_plaintext` too |
 | `ca_file` | none | PEM certificates to trust instead of the public roots |
-| `password_env` or `password_file` | none | Server password (`PASS`). Account login with SASL is not supported yet |
+| `password_env` or `password_file` | none | Server password (`PASS`), not the account password |
+| `account` | none | Table, see [Account login](#account-login) |
 
 | Channel key | Default | Meaning |
 | --- | --- | --- |
@@ -46,6 +47,58 @@ Each `[networks.NAME]` needs at least one channel. Unknown keys are refused.
 Secrets cannot be written in the file itself. Name an environment variable (`*_env`) or a file (`*_file`), not both. One trailing newline is removed from a secret file. Relative paths, including `ca_file`, are relative to the working directory, not to the configuration file.
 
 With `ca_file`, the server certificate can be signed by a private authority or be self-signed. A self-signed server certificate flagged as an authority (`CA:TRUE`) is refused.
+
+### Account login
+
+With an `account` table, the daemon logs in before it joins any channel. It uses SASL PLAIN:
+
+```toml
+[networks.example.account]
+name = "keeper"
+password_env = "XDCC_EXAMPLE_ACCOUNT_PASSWORD"
+```
+
+On a network without SASL, add a `nickserv` table. The daemon then uses NickServ and does not try SASL:
+
+```toml
+[networks.example.account.nickserv]
+address = "NickServ@services.example.net"
+prefix = "NickServ!NickServ@services.example.net"
+```
+
+| Account key | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Account name, without spaces. It is sent even when the daemon uses another nickname |
+| `password_env` or `password_file` | required | Account password. With `nickserv`, it has no spaces and fits with the name and address in one IRC line of 512 bytes |
+| `allow_plaintext` | `false` | Must be `true` to log in with `tls = false`, and is refused with TLS |
+| `nickserv` | none | Table. Without it, the daemon uses SASL |
+
+| NickServ key | Default | Meaning |
+| --- | --- | --- |
+| `address` | required | `nickname@server` of the service. The password is sent there |
+| `prefix` | required | `nickname!user@host` of the service, with the same nickname as `address`. Only messages with exactly this prefix can confirm or refuse the login |
+
+To find both values, run `/whois NickServ` in a normal IRC client, and check the answer against the documentation of the network. `address` is the nickname followed by `@` and the server NickServ is on. Copy `prefix` exactly, including upper and lower case.
+
+After the welcome, the daemon sends `IDENTIFY name password` to `address`. The login is confirmed by numeric `900`, or by a message from `prefix` that contains `you are now identified`, `password accepted` or `you are now logged in`. Case is ignored.
+
+The login counts as refused:
+
+- with SASL, on numeric `902`, or on `904` after the password was sent,
+- with NickServ, on a message from `prefix` that contains `invalid password`, `password incorrect`, `incorrect password`, `authentication failed`, `isn't registered`, `is not registered` or `is not a registered`,
+- with NickServ, when 30 seconds pass without confirmation although a user with the nickname of NickServ answered. This covers wording the daemon does not know, and a wrong `prefix`.
+
+Not covered:
+
+- registering an account,
+- SASL EXTERNAL,
+- services that do not accept `IDENTIFY name password`,
+- networks that refuse a message to `nickname@server`,
+- a confirmation in other words, without numeric `900`,
+- colour codes inside one of the phrases above,
+- a network that lets users take the user and host of NickServ,
+- a server that logs you in before `IDENTIFY` is sent, for example through the server password, and then sends no new confirmation,
+- being logged out after joining: the daemon does not notice.
 
 ## Running
 
@@ -58,6 +111,8 @@ Logs go to stderr. Stop the daemon with Ctrl-C or `SIGTERM`: it sends `QUIT` and
 The daemon recovers on its own:
 
 - **Lost connection**: it reconnects after 10 seconds, doubling up to 10 minutes. The delay starts over once a connection has stayed registered for 10 minutes.
+- **Refused login**: it disconnects and tries again after 10 minutes.
+- **Other login failure**, such as a server without SASL or a NickServ that does not answer: it disconnects and tries again with the same delays as for a lost connection. With an account configured, it never joins without the login, and it never falls back from SASL to NickServ.
 - **Silent server**: after 60 seconds without a line it sends `PING`, and reconnects if nothing arrives in the next 30 seconds.
 - **Unresponsive server**: it gives up on a connection that takes more than 30 seconds to open, 60 seconds to welcome us, or 10 seconds to accept a line.
 - **Refused or kicked from a channel**: it logs why and joins again after 30 seconds, doubling up to 1 hour. The delay starts over after 10 minutes in the channel. A `JOIN` without answer for 60 seconds counts as refused.
