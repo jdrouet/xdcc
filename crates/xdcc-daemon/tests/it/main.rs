@@ -2,6 +2,7 @@ mod announcement;
 mod cli;
 mod config;
 mod fake_server;
+mod index;
 mod irc;
 mod login;
 mod network;
