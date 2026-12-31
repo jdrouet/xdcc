@@ -389,6 +389,8 @@ async fn ignores_a_confirmation_from_someone_else() {
         "irc.example",
     ] {
         notice(&mut server, prefix, confirmation).await;
+        // Nor can they refuse the login.
+        notice(&mut server, prefix, "Invalid password").await;
     }
     server.send(":irc.example MODE finder +r").await;
     sync(&mut server).await;
