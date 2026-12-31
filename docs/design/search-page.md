@@ -123,7 +123,7 @@ One result, built with `createElement` and `textContent`:
 
 ```html
 <li tabindex="-1">
-  <p class="name"><bdi>Made-up.File.tar</bdi></p>
+  <p class="name"><bdi dir="ltr">Made-up.File.tar</bdi></p>
   <dl>
     <div><dt>Size</dt><dd>about 45 MB</dd></div>
     <div><dt>Bot</dt><dd><bdi>ExampleBot</bdi></dd></div>
@@ -141,11 +141,13 @@ One result, built with `createElement` and `textContent`:
 - **Names** (file and bot): show them whole, wrapped, never cut. Before display, replace each invisible or direction-changing character with `U+FFFD`, so a name can't pretend to have another extension:
 
   ```js
-  name.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}\u200B\u2060\uFEFF]/gu, "\uFFFD")
+  name
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}\u00AD\u115F\u1160\u200B\u2060\u2800\u3164\uFEFF\uFFA0]/gu, "\uFFFD")
+    .replace(/\p{Zs}/gu, " ")
   ```
 
-  Real right-to-left letters stay, and `bdi` keeps them from moving the text around them. Only the display changes: keep the original values in the script.
-- **Size**: "about", then the largest unit among KB, MB, GB and TB that gives at least 1, or KB for less. Powers of 1024, as bots announce them. At most one decimal, without `.0`. A size of 0 shows "unknown".
+  Every kind of space becomes a plain one, so wide spaces can't push the end of a name out of sight. Real right-to-left letters stay, and `bdi` keeps them from moving the text around them. The `bdi` of a file name has `dir="ltr"`, so the extension of a right-to-left name stays on the right. The bot name doesn't. Only the display changes: keep the original values in the script.
+- **Size**: "about", then the largest unit among KB, MB, GB and TB that gives at least 1, or KB for less. Powers of 1024, as bots announce them. At most one decimal, without `.0`. A size of 0 shows "unknown". A value that rounds to 1024 takes the next unit: "about 1 GB".
 - **Last seen**: `Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" })`, in the time zone of the browser. No relative time: it becomes wrong while the page stays open.
 
 ## States and copy
@@ -202,7 +204,8 @@ With one added pack, write "1 more pack shown."
 - A new search cancels the running one, including a "Show more". An answer to a cancelled request changes nothing.
 - A request without a complete answer after 15 seconds is cancelled and shown as "no answer".
 - A `200` whose body isn't the expected JSON counts as "Other error".
-- Move the focus to the results heading only if the user hasn't changed the search text or moved the focus out of the form meanwhile. This move closes the phone keyboard, lets the arrow keys scroll, and makes a screen reader say the heading. Clear `search-status` then, so nothing is said twice.
+- Move the focus to the results heading only if the user hasn't changed the search text or moved the focus out of the form meanwhile. This move closes the phone keyboard, lets the arrow keys scroll, and makes a screen reader say the heading. Clear `search-status` then, so nothing is said twice. If the focus doesn't move, write the text of the results heading in `search-status`, so the results are announced.
+- Keep "Show more" on the screen after its loading and failure messages, and the first added pack after a success: `scrollIntoView({ block: "nearest" })`.
 - Don't set `maxlength` on the search input: it silently cuts a pasted name.
 
 ## Visual design
@@ -237,6 +240,7 @@ Ratios use the WCAG formula and are rounded down. Text needs 4.5, borders and ou
 - **Controls**: `min-height: 2.75rem` (44px), 1px `--border`. "Search" and "Continue" are filled with `--accent`. "Forget token" and "Show more" have a `--bg` background.
 - **Details**: `dl` is flex, wraps, `--space-4` between columns and `--space-1` between rows. In each `div`, `dt` and `dd` are on one line with `--space-1` between them, and wrap if needed.
 - **Long names**: `overflow-wrap: anywhere` and `min-width: 0` on the name, `dd`, headings and messages. The name also has `overflow: hidden`, so stacked accents can't cover other results.
+- **Results**: `scroll-margin: var(--space-2)` on `li`, so a pack scrolled into view doesn't touch the edge.
 - **Focus**: `:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }`. Never remove it, including on the heading and the results that receive the focus.
 - **`aria-disabled` button**: `--muted` text and `cursor: default`.
 - **Hidden parts**: `[hidden] { display: none !important }`, because `display: flex` would show them.

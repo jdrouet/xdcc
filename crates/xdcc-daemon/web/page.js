@@ -29,7 +29,9 @@ let shown = null;
 
 // Names come from bots: no invisible or direction-changing character reaches the page.
 const clean = (name) =>
-  name.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}\u200B\u2060\uFEFF]/gu, "\uFFFD");
+  name
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}\u00AD\u115F\u1160\u200B\u2060\u2800\u3164\uFEFF\uFFA0]/gu, "\uFFFD")
+    .replace(/\p{Zs}/gu, " ");
 
 function say(status, message, isError = false) {
   status.textContent = message;
@@ -81,7 +83,7 @@ function size(bytes) {
   const units = ["KB", "MB", "GB", "TB"];
   let value = bytes / 1024;
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
+  while (Math.round(value * 10) >= 10240 && unit < units.length - 1) {
     value /= 1024;
     unit += 1;
   }
@@ -95,7 +97,10 @@ function element(tag, ...children) {
 }
 
 function item(pack) {
-  const name = element("p", element("bdi", clean(pack.file_name)));
+  const file = element("bdi", clean(pack.file_name));
+  // A right to left name must not move its extension to the left.
+  file.dir = "ltr";
+  const name = element("p", file);
   name.className = "name";
   const seen = new Date(pack.last_seen * 1000);
   const time = element("time", dates.format(seen));
@@ -204,11 +209,14 @@ async function search() {
     heading();
     more.hidden = next === null;
     results.hidden = false;
-    say(searchStatus, "");
     const focused = document.activeElement;
     // Some browsers leave the focus on the body after a click on a button.
     if (queryInput.value === typed && (focused === document.body || searchForm.contains(focused))) {
+      say(searchStatus, "");
       title.focus();
+    } else {
+      // Without the focus, only the status announces the results.
+      say(searchStatus, title.textContent);
     }
   } else if (answer.status === 400 && mistake(answer.body) !== null) {
     refuseQuery(mistake(answer.body));
@@ -223,6 +231,7 @@ async function showMore() {
   if (more.getAttribute("aria-disabled") === "true") return;
   more.setAttribute("aria-disabled", "true");
   say(moreStatus, "Loading more packs...");
+  more.scrollIntoView({ block: "nearest" });
   const parameters = new URLSearchParams({ q: shown.q, after: shown.next });
   const answer = await request(`api/packs?${parameters}`, token);
   if (answer === null) return;
@@ -233,6 +242,7 @@ async function showMore() {
   more.removeAttribute("aria-disabled");
   if (!isPage(answer)) {
     say(moreStatus, "Could not load more packs. Try again.", true);
+    more.scrollIntoView({ block: "nearest" });
     return;
   }
   const added = answer.body.packs.map(item);
@@ -249,6 +259,8 @@ async function showMore() {
     added[0].focus();
   }
   more.hidden = shown.next === null;
+  // Once the layout is final.
+  added[0]?.scrollIntoView({ block: "nearest" });
 }
 
 async function enterToken() {

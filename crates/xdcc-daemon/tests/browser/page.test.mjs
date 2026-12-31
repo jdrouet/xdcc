@@ -19,6 +19,7 @@ const DAEMON = resolve(
 );
 const LONG_NAME = `hostile ${"a".repeat(400)}.mkv`;
 const HEBREW_NAME = "hostile שלום עולם.mkv";
+const ARABIC_NAME = "ملف تجريبي.pdf";
 const PACKS = [
   ["45M", "Made-up.File.tar"],
   ["350M", "Made-up.Show.S01E01.720p.mkv"],
@@ -31,6 +32,9 @@ const PACKS = [
   ["1M", HEBREW_NAME],
   ...Array.from({ length: 60 }, (_, i) => ["7M", `Lengthy.File.${String(i + 1).padStart(3, "0")}.mkv`]),
   ["9000T", "huge.claim.img"],
+  ["1023.99M", "rounded.claim.img"],
+  ["1M", ARABIC_NAME],
+  ["1M", "blank\u00ADname\u3164a\u2800b\u00A0c\u2003d.txt"],
   // Announced last: once it is found, every pack is stored.
   ["1M", "zz.marker"],
 ];
@@ -361,6 +365,96 @@ test("a size above what a number holds exactly is shown", async () => {
 
   await says(page, "#results-title", '1 pack for "huge claim"');
   await says(page, "#packs dd", "about 9000 TB");
+});
+
+test("a size that rounds to 1024 takes the next unit", async () => {
+  const page = await signedIn();
+  await search(page, "rounded claim");
+
+  await says(page, "#results-title", '1 pack for "rounded claim"');
+  await says(page, "#packs dd", "about 1 GB");
+});
+
+test("a right to left name keeps its extension on the right", async () => {
+  const page = await signedIn();
+  await search(page, "تجريبي");
+  await says(page, "#results-title", '1 pack for "تجريبي"');
+
+  const [name, extension] = await page.evaluate(() => {
+    const text = document.querySelector("#packs .name bdi").firstChild;
+    const box = (start, end) => {
+      const range = document.createRange();
+      range.setStart(text, start);
+      range.setEnd(text, end);
+      return range.getBoundingClientRect().toJSON();
+    };
+    const dot = text.data.lastIndexOf(".");
+    return [box(0, dot), box(dot + 1, text.data.length)];
+  });
+
+  assert.ok(extension.left >= name.right, JSON.stringify({ name, extension }));
+});
+
+test("blank characters in a name are shown", async () => {
+  const page = await signedIn();
+  await search(page, "blank");
+
+  await says(page, "#results-title", '1 pack for "blank"');
+
+  assert.deepEqual(await names(page), ["blank\uFFFDname\uFFFDa\uFFFDb c d.txt"]);
+});
+
+test("results that do not take the focus are announced", async () => {
+  const page = await signedIn();
+  for (const leave of [() => page.press("#query", "x"), () => page.focus("#forget")]) {
+    const held = await hold(page);
+    await search(page, "fake");
+    const route = await held();
+    await leave();
+
+    await json(route, 200, fakePage(2));
+
+    await says(page, "#search-status", '2 packs for "fake"');
+    assert.notEqual(await focused(page), "results-title");
+  }
+});
+
+test("show more and the first added pack stay on the screen", async () => {
+  const page = await signedIn({ viewport: { width: 390, height: 500 } });
+  const box = (selector) => page.$eval(selector, (node) => node.getBoundingClientRect().toJSON());
+  // Puts the bottom of the button at the bottom of the screen, plus `below` pixels.
+  const place = (below = 0) =>
+    page.$eval("#more", (node, offset) => {
+      window.scrollBy(0, node.getBoundingClientRect().bottom - window.innerHeight - offset);
+    }, below);
+  const onScreen = async (selector) => {
+    const { top, bottom } = await box(selector);
+    assert.ok(top >= 0 && bottom <= 500.5, `${selector}: ${top} to ${bottom}`);
+  };
+  await answerWith(page, (route) => json(route, 200, fakePage(10, "c1")));
+  await search(page, "fake");
+  await says(page, "#results-title", 'First 10 packs for "fake"');
+  await page.unrouteAll();
+
+  let held = await hold(page);
+  await place();
+  await page.click("#more");
+  let route = await held();
+  await says(page, "#more-status", "Loading more packs...");
+  await onScreen("#more");
+  await place(30);
+  await json(route, 500, { error: "internal" });
+  await says(page, "#more-status", "Could not load more packs. Try again.");
+  await onScreen("#more");
+
+  held = await hold(page);
+  await place();
+  await page.click("#more");
+  route = await held();
+  await json(route, 200, fakePage(10, "c2", 11));
+  await says(page, "#more-status", "10 more packs shown.");
+  assert.equal(await focusedName(page), "fake.11.tar");
+  await onScreen("#packs li:nth-child(11)");
 });
 
 test("check 9: no sideways scrolling on a 320px wide screen", async () => {
