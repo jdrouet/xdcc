@@ -19,7 +19,12 @@ trap 'sudo journalctl -u xdcc-daemon --no-pager' ERR
 sudo useradd --system --user-group --no-create-home --home-dir /var/lib/xdcc --shell /usr/sbin/nologin xdcc
 sudo install "$dir/xdcc-daemon" /usr/local/bin/
 sudo install -d -g xdcc -m 750 /etc/xdcc
+token=made-up-token-16
+echo "$token" | sudo install -g xdcc -m 640 /dev/stdin /etc/xdcc/web.token
 sudo install -g xdcc -m 640 /dev/stdin /etc/xdcc/xdcc.toml <<'EOF'
+[web]
+token_file = "/etc/xdcc/web.token"
+
 [networks.alpha]
 host = "127.0.0.1"
 port = 1
@@ -45,7 +50,18 @@ wait_for() {
     done
 }
 
+status() { curl -s --max-time 10 -o /dev/null -w '%{http_code}' "$@"; }
+serves_the_page() {
+    local url=http://127.0.0.1:8080
+    curl -sS --max-time 10 --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null $url/
+    test "$(status $url/api/token)" = 401
+    test "$(status -H "Authorization: Bearer $token" $url/api/token)" = 204
+    curl -sSf --max-time 10 $url/ | grep -F '<title>Search packs - xdcc</title>'
+    test "$(sudo journalctl -u xdcc-daemon --no-pager | grep -cF "$token" || true)" = 0
+}
+
 wait_for runs
+serves_the_page
 sudo systemctl kill -s KILL xdcc-daemon
 wait_for restarted
 sudo systemctl stop xdcc-daemon
@@ -89,6 +105,7 @@ sudo rm $unit /usr/local/bin/xdcc-daemon
 sudo systemctl daemon-reload
 install_package "$tmp/check.deb"
 wait_for runs
+serves_the_page
 test "$(program)" = /usr/bin/xdcc-daemon
 test "$(fingerprint $config)" = "$config_before"
 
@@ -97,6 +114,7 @@ before=$(fingerprint $config)
 inode=$(sudo stat -c %i $db)
 install_package "$deb"
 wait_for runs
+serves_the_page
 test "$(property MainPID)" != "$pid"
 test "$(dpkg-query -W -f='${Version}' xdcc-daemon)" = "$(dpkg-deb -f "$deb" Version)"
 test "$(fingerprint $config)" = "$before"
@@ -122,6 +140,7 @@ sudo systemctl daemon-reload
 
 # Purge takes everything but the user.
 sudo cp $config "$tmp/config"
+sudo cp /etc/xdcc/web.token "$tmp/token"
 install_package "$deb"
 # The disable above is remembered as the administrator's choice.
 sudo systemctl enable --now xdcc-daemon
@@ -145,8 +164,10 @@ systemctl is-enabled xdcc-daemon
 test "$(stat -c '%U:%G %a' /etc/xdcc)" = "root:xdcc 750"
 test "$(sudo stat -c '%U:%G %a' /etc/xdcc/xdcc.env)" = "root:root 600"
 sudo install -g xdcc -m 640 "$tmp/config" $config
+sudo install -g xdcc -m 640 "$tmp/token" /etc/xdcc/web.token
 sudo systemctl start xdcc-daemon
 wait_for runs
+serves_the_page
 purge_package
 
 # Without systemd.

@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use crate::fake_server::{FakeServer, REAL_LIMIT, accept};
 use crate::temp_dir;
-use crate::web::{TOKEN, answer, get, request};
+use crate::web::{TOKEN, answer, get, request, send};
 
 fn daemon(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xdcc-daemon"))
@@ -615,12 +615,31 @@ async fn docker(args: &[&str]) -> String {
 fn run_image(container: &str, volume: &str, config: &Path) -> Child {
     tokio::process::Command::new("docker")
         .args(["run", "--name", container, "--network", "host"])
+        .args(["-e", &format!("XDCC_TEST_TOKEN={TOKEN}")])
         .args(["-v", &format!("{volume}:/data")])
         .args(["-v", &format!("{}:/etc/xdcc.toml:ro", config.display())])
         .arg("xdcc")
         .kill_on_drop(true)
         .spawn()
         .unwrap()
+}
+
+async fn assert_serves_the_page(address: SocketAddr) {
+    // A Docker desktop forwards the port of a host network container a moment late.
+    let up = async { while TcpStream::connect(address).await.is_err() {} };
+    timeout(REAL_LIMIT, up).await.expect("no web port");
+    for (path, status) in [("/api/token", 401), ("/", 200)] {
+        let request = request("GET", path, None);
+        let response = timeout(REAL_LIMIT, send(address, request.as_bytes())).await;
+        let answered = answer(path, &response.expect("no answer"));
+        assert_eq!(answered.status, status, "{path}");
+    }
+    assert_eq!(get(address, "/api/token").await.status, 204);
+    let page = get(address, "/").await.body;
+    assert!(
+        page.contains("<title>Search packs - xdcc</title>"),
+        "{page}"
+    );
 }
 
 async fn stop_image(container: &str, daemon: Child, mut server: FakeServer<TcpStream>) {
@@ -642,7 +661,12 @@ async fn the_image_keeps_the_index_and_quits_on_stop() {
     assert_eq!(user.trim(), "65532");
 
     let (listener, config) = network("alpha", "", "").await;
-    let config = config_file("image", &config);
+    // Host networking: the port must be free here, and is chosen before the daemon starts.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    let web = WEB.replace("127.0.0.1:0", &address.to_string());
+    let config = config_file("image", &(web + &config));
     // The image runs as another user.
     fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
     let id = std::process::id();
@@ -656,6 +680,7 @@ async fn the_image_keeps_the_index_and_quits_on_stop() {
     let mut server = join(&listener, "alpha").await;
     announce(&mut server, "#alpha-one", "#1 1x [1M] one.mkv").await;
     sync(&mut server).await;
+    assert_serves_the_page(address).await;
     stop_image(first, daemon, server).await;
     docker(&["rm", first]).await;
 

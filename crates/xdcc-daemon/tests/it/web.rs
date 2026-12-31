@@ -67,7 +67,7 @@ fn record(web: &Web, number: u32, file_name: &str) {
 }
 
 /// Sends the bytes and reads until the daemon closes.
-async fn send(address: SocketAddr, request: &[u8]) -> String {
+pub async fn send(address: SocketAddr, request: &[u8]) -> String {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request).await.unwrap();
     let mut response = String::new();
