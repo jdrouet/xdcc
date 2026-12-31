@@ -7,13 +7,15 @@ Tools to find files offered by bots on IRC and download them:
 - a daemon that stays connected to several IRC networks and channels, and indexes the announced packs in SQLite,
 - a web UI to search the index and download packs through the browser. The server keeps no copy of the files.
 
-So far the daemon connects to the configured networks, logs in to your accounts, joins the channels and stays there. It indexes nothing and has no web UI yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
+So far the daemon connects to the configured networks, logs in to your accounts, joins the channels, stays there and indexes the announced packs. It has no search and no web UI yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
 
 ## Configuration
 
 The daemon reads one TOML file:
 
 ```toml
+database = "xdcc.db"
+
 [networks.example]
 host = "irc.example.net"
 nickname = "finder"
@@ -28,6 +30,8 @@ key_file = "made-up-private.key"
 ```
 
 Each `[networks.NAME]` needs at least one channel. Unknown keys are refused.
+
+`database` is the file of the [index](#index). It is optional and defaults to `xdcc.db`. A relative path is relative to the working directory, not to the configuration file. The key must come before the first `[networks...]` table. The daemon creates the file, but its directory must exist.
 
 | Network key | Default | Meaning |
 | --- | --- | --- |
@@ -100,6 +104,41 @@ Not covered:
 - a server that logs you in before `IDENTIFY` is sent, for example through the server password, and then sends no new confirmation,
 - being logged out after joining: the daemon does not notice.
 
+## Index
+
+The daemon indexes the packs that bots announce in the configured channels. It ignores private messages and notices. It recognises this line format:
+
+```text
+#12   30x [ 45M] Made-up.File.tar
+```
+
+That is `#` and the pack number, a count followed by `x`, the size in brackets with the unit `K`, `M`, `G` or `T`, then the file name. Colour and style codes are removed first. Lines in any other format are ignored.
+
+The index is the SQLite table `packs`, with one row per network, bot and pack number. A new announcement for the same three updates the row.
+
+| Column | Meaning |
+| --- | --- |
+| `network` | Network name from the configuration |
+| `bot_key` | Nickname of the bot, lower-cased by the rules of the network |
+| `number` | Pack number |
+| `bot` | Nickname of the bot, as last written |
+| `file_name` | File name |
+| `approximate_size` | Size in bytes. It is approximate: bots round the size they announce |
+| `last_seen` | Time of the last announcement, in seconds since 1970 (UTC) |
+
+To list the packs seen last, run this from the working directory of the daemon, as the same user. Only read from the database. The `sqlite3` tool must be version 3.37 or later.
+
+```sh
+sqlite3 xdcc.db "SELECT network, bot, number, file_name, approximate_size, datetime(last_seen, 'unixepoch') FROM packs ORDER BY last_seen DESC LIMIT 20"
+```
+
+SQLite keeps `xdcc.db-wal` and `xdcc.db-shm` files next to the database. They belong with it: do not delete or move one without the others.
+
+Nothing is removed from the index yet. Some changes leave old rows behind:
+
+- Renaming a network in the configuration creates new rows under the new name. The old rows stay.
+- Bot nicknames are compared with the `CASEMAPPING` of the network: `rfc1459` until the network announces one, and `ascii` if it announces an unknown one. If a network changes it, the old rows of the affected nicknames stay.
+
 ## Running
 
 ```sh
@@ -107,6 +146,10 @@ cargo run --release -p xdcc-daemon -- xdcc.toml
 ```
 
 Logs go to stderr. Stop the daemon with Ctrl-C or `SIGTERM`: it sends `QUIT` and exits within a few seconds.
+
+The daemon does not start if it cannot open the database. If storing a pack fails later, it logs `pack not stored` for that pack and keeps its connections. It does the same when 1024 packs are already waiting to be stored.
+
+On stop, the daemon writes the waiting packs. It waits at most 2 seconds for the database, then logs that packs still queued may be lost. Lines it has not read when it stops are not indexed.
 
 The daemon recovers on its own:
 
