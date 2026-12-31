@@ -14,6 +14,10 @@ _Avoid_: Server, host
 A room on a network where bots announce their packs.
 _Avoid_: Room, chan
 
+**Channel key**:
+The secret some channels ask for when joining.
+_Avoid_: Channel password
+
 **Bot**:
 An IRC user that offers packs, identified by its nickname on a network.
 _Avoid_: Sender, peer, seeder
@@ -25,6 +29,10 @@ _Avoid_: Event, ad, listing
 **Account**:
 Our registered identity on a network, used to log in.
 _Avoid_: User, login
+
+**Nickname**:
+The name we use on a network. It can differ from the configured one when that one is taken. It is not the account.
+_Avoid_: Username, handle
 
 ### Index
 

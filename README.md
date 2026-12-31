@@ -5,7 +5,63 @@ Tools to find files offered by bots on IRC and download them:
 - a daemon that stays connected to several IRC networks and channels, and indexes the announced packs in SQLite,
 - a web UI to search the index and download packs through the browser. The server keeps no copy of the files.
 
-Nothing is usable yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
+So far the daemon connects to the configured networks, joins the channels and stays there. It indexes nothing and has no web UI yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
+
+## Configuration
+
+The daemon reads one TOML file:
+
+```toml
+[networks.example]
+host = "irc.example.net"
+nickname = "finder"
+password_env = "XDCC_EXAMPLE_PASSWORD"
+
+[[networks.example.channels]]
+name = "#made-up"
+
+[[networks.example.channels]]
+name = "#made-up-private"
+key_file = "made-up-private.key"
+```
+
+Each `[networks.NAME]` needs at least one channel. Unknown keys are refused.
+
+| Network key | Default | Meaning |
+| --- | --- | --- |
+| `host` | required | Host name or IP address |
+| `nickname` | required | At most 30 characters: letters, digits, `-` and ``[]\`_^{\|}``, not starting with a digit or `-` |
+| `port` | `6697`, or `6667` without TLS | Port |
+| `tls` | `true` | `false` connects in plaintext, which also sends the password and keys in clear |
+| `ca_file` | none | PEM certificates to trust instead of the public roots |
+| `password_env` or `password_file` | none | Server password (`PASS`). Account login with SASL is not supported yet |
+
+| Channel key | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Starts with `#`, `&`, `+` or `!` |
+| `key_env` or `key_file` | none | Channel key, without spaces or commas |
+
+Secrets cannot be written in the file itself. Name an environment variable (`*_env`) or a file (`*_file`), not both. One trailing newline is removed from a secret file. Relative paths, including `ca_file`, are relative to the working directory, not to the configuration file.
+
+With `ca_file`, the server certificate can be signed by a private authority or be self-signed. A self-signed server certificate flagged as an authority (`CA:TRUE`) is refused.
+
+## Running
+
+```sh
+cargo run --release -p xdcc-daemon -- xdcc.toml
+```
+
+Logs go to stderr. Stop the daemon with Ctrl-C or `SIGTERM`: it sends `QUIT` and exits within a few seconds.
+
+The daemon recovers on its own:
+
+- **Lost connection**: it reconnects after 10 seconds, doubling up to 10 minutes. The delay starts over once a connection has stayed registered for 10 minutes.
+- **Silent server**: after 60 seconds without a line it sends `PING`, and reconnects if nothing arrives in the next 30 seconds.
+- **Unresponsive server**: it gives up on a connection that takes more than 30 seconds to open, 60 seconds to welcome us, or 10 seconds to accept a line.
+- **Refused or kicked from a channel**: it logs why and joins again after 30 seconds, doubling up to 1 hour. The delay starts over after 10 minutes in the channel. A `JOIN` without answer for 60 seconds counts as refused.
+- **Nickname taken**: it tries the first 8 characters of the nickname followed by `1` to `9`. Each new connection starts with the configured nickname again.
+
+It sends at most 4 `JOIN` at once, then one every 2 seconds.
 
 ## Contributing
 
