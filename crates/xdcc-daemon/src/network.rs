@@ -24,6 +24,7 @@ const STABLE_AFTER: Duration = Duration::from_secs(10 * 60);
 // Servers disconnect clients that send too much at once.
 const JOIN_BURST: usize = 4;
 const JOIN_INTERVAL: Duration = Duration::from_secs(2);
+const NICKNAME_FALLBACKS: u8 = 9;
 
 /// Connects, registers and joins the channels, and does it again whenever the connection
 /// ends, until `stop` becomes true or loses its sender.
@@ -130,6 +131,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         // For the welcome at first, then for the next line of the server.
         let mut deadline = Instant::now() + REGISTRATION_LIMIT;
         let mut pinged = false;
+        let mut fallbacks = 0;
         let mut channels = self.network.channels.iter();
         let mut next_join = Instant::now();
         loop {
@@ -173,11 +175,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                         "PING" => self.pong(&message).await?,
                         "001" if registered.is_none() => {
                             *registered = Some(Instant::now());
+                            let ours = message.params.first().map_or("", String::as_str);
+                            let nickname = redact(self.network, ours);
+                            tracing::info!(network = %self.network.name, ?nickname, "registered");
                             deadline = Instant::now() + SILENCE_LIMIT;
                             for channel in channels.by_ref().take(JOIN_BURST) {
                                 self.join(channel.name.as_str(), channel.key.as_ref()).await?;
                             }
                             next_join = Instant::now() + JOIN_INTERVAL;
+                        }
+                        // Once registered, 437 is about a channel.
+                        "433" | "436" | "437" if registered.is_none() => {
+                            if fallbacks == NICKNAME_FALLBACKS {
+                                return Err(io::Error::other("every nickname is taken"));
+                            }
+                            fallbacks += 1;
+                            self.try_nickname(fallbacks).await?;
                         }
                         "ERROR" | "432" | "464" | "465" => {
                             let reason = message.params.last().map_or("", String::as_str);
@@ -209,6 +222,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
             user.push_str("user");
         }
         self.send("USER", &[&user, "0", "*", nickname]).await
+    }
+
+    // 9 characters is the longest nickname every server accepts.
+    async fn try_nickname(&mut self, attempt: u8) -> io::Result<()> {
+        let start: String = self.network.nickname.chars().take(8).collect();
+        let nickname = format!("{start}{attempt}");
+        tracing::info!(network = %self.network.name, %nickname, "nickname taken, trying another");
+        self.send("NICK", &[&nickname]).await
     }
 
     async fn join(&mut self, channel: &str, key: Option<&Secret>) -> io::Result<()> {
