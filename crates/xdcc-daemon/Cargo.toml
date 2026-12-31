@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT"
-description = "Search the packs of XDCC bots and download them from a browser"
+description = "Index the packs that XDCC bots announce on IRC"
 homepage = "https://github.com/jdrouet/xdcc"
 
 [dependencies]
@@ -27,9 +27,8 @@ maintainer = "Jeremie Drouet <jdrouet@users.noreply.github.com>"
 copyright = "2026, Jeremie Drouet <jdrouet@users.noreply.github.com>"
 license-file = ["../../LICENSE", "0"]
 extended-description = """\
-A daemon that connects to IRC networks, indexes the packs that bots announce \
-and serves a web UI to search them. It relays a requested pack to the browser \
-and keeps no copy."""
+A daemon that connects to IRC networks, joins the configured channels and \
+indexes the packs that bots announce into SQLite."""
 depends = "passwd"
 section = "net"
 priority = "optional"
