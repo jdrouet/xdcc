@@ -129,7 +129,7 @@ The first start after an update from 0.2.0 indexes the words of the packs alread
 | `approximate_size` | Size in bytes. It is approximate: bots round the size they announce |
 | `last_seen` | Time of the last announcement, in seconds since 1970 (UTC) |
 
-To list the packs seen last, run this from the working directory of the daemon, as the same user. Only read from the database: adding a pack or changing a file name with `sqlite3` fails, because the search words are computed by the daemon. The `sqlite3` tool must be version 3.37 or later.
+To list the packs seen last, run this from the working directory of the daemon, as the same user. Only read from the database: adding a pack or changing a file name with `sqlite3` fails, because the search words are computed by the daemon. The `sqlite3` tool must be version 3.37 or later, and 3.43 or later to query `pack_words`.
 
 ```sh
 sqlite3 xdcc.db "SELECT network, bot, number, file_name, approximate_size, datetime(last_seen, 'unixepoch') FROM packs ORDER BY last_seen DESC LIMIT 20"
