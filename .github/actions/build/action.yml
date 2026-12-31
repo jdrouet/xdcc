@@ -1,0 +1,33 @@
+name: Build
+description: Builds and checks the image and the program of the runner's architecture, then uploads both.
+runs:
+  using: composite
+  steps:
+    - run: rustup toolchain install
+      shell: bash
+    - run: docker build -t xdcc .
+      shell: bash
+    - run: docker build --target archive --output dist .
+      shell: bash
+    - run: cargo test -p xdcc-daemon --test it -- --ignored
+      shell: bash
+    - run: bash "$GITHUB_ACTION_PATH/check.sh"
+      shell: bash
+    - id: save
+      run: |
+        arch=$(dpkg --print-architecture)
+        docker save xdcc | gzip > "image-$arch.tar.gz"
+        echo "arch=$arch" >> "$GITHUB_OUTPUT"
+      shell: bash
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: program-${{ steps.save.outputs.arch }}
+        path: dist/*.tar.gz
+        if-no-files-found: error
+        retention-days: 7
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: image-${{ steps.save.outputs.arch }}
+        path: image-${{ steps.save.outputs.arch }}.tar.gz
+        if-no-files-found: error
+        retention-days: 7
