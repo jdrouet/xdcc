@@ -1,6 +1,7 @@
 //! Logs in to an account with SASL PLAIN, one message of the server at a time.
 
-use std::fmt::Display;
+use std::error::Error;
+use std::fmt::{self, Display};
 use std::io;
 
 use crate::config::{Account, Secret};
@@ -13,6 +14,18 @@ pub(crate) struct Login {
     payload: Secret,
     step: Step,
 }
+
+/// The server refused the password: trying again soon cannot help.
+#[derive(Debug)]
+pub(crate) struct LoginRefused(String);
+
+impl Display for LoginRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "login refused: {}", self.0)
+    }
+}
+
+impl Error for LoginRefused {}
 
 /// What the daemon waits for.
 enum Step {
@@ -71,6 +84,10 @@ impl Login {
             }
             // The list of mechanisms, then 904 tells that ours was refused.
             "908" if matches!(self.step, Step::Result) => Ok(Vec::new()),
+            "902" => Err(refused(format!("{command}: {reason}"))),
+            "904" if matches!(self.step, Step::Result) => {
+                Err(refused(format!("{command}: {reason}")))
+            }
             "001" => Err(failed("welcomed before the login succeeded")),
             "421"
                 if ["CAP", "AUTHENTICATE"]
@@ -79,7 +96,7 @@ impl Login {
             {
                 Err(failed(format!("{command} {}: {reason}", param(1))))
             }
-            "410" | "901" | "902" | "904" | "905" | "906" | "907" | "908" => {
+            "410" | "901" | "904" | "905" | "906" | "907" | "908" => {
                 Err(failed(format!("{command}: {reason}")))
             }
             _ => Ok(Vec::new()),
@@ -149,4 +166,8 @@ fn line(command: &str, params: &[&str]) -> io::Result<Line> {
 
 fn failed(why: impl Display) -> io::Error {
     io::Error::other(format!("SASL login failed: {why}"))
+}
+
+fn refused(why: String) -> io::Error {
+    io::Error::other(LoginRefused(why))
 }

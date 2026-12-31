@@ -108,6 +108,21 @@ async fn join(listener: &TcpListener, name: &str) -> FakeServer<TcpStream> {
     server
 }
 
+/// Answers the daemon until it has sent its SASL payload.
+async fn log_in(listener: &TcpListener, payload: &str) -> FakeServer<TcpStream> {
+    let mut server = FakeServer::real_time(accept(listener).await);
+    server.expect("CAP LS 302").await;
+    server.expect("NICK finder").await;
+    server.expect("USER finder 0 * finder").await;
+    server.send(":irc.example CAP * LS :sasl").await;
+    server.expect("CAP REQ sasl").await;
+    server.send(":irc.example CAP finder ACK :sasl").await;
+    server.expect("AUTHENTICATE PLAIN").await;
+    server.send("AUTHENTICATE +").await;
+    server.expect(&format!("AUTHENTICATE {payload}")).await;
+    server
+}
+
 #[tokio::test]
 async fn joins_two_networks() {
     let (alpha, alpha_config) = network("alpha", "", "").await;
@@ -216,4 +231,47 @@ async fn keeps_a_network_when_another_is_down() {
 
     server.send("PING :still there").await;
     server.expect("PONG :still there").await;
+}
+
+#[tokio::test]
+async fn a_refused_login_does_not_affect_the_other_networks() {
+    let account = |name: &str| {
+        format!(
+            "[networks.{name}.account]\nname = \"keeper\"\n\
+             password_env = \"XDCC_TEST_PASSWORD\"\nallow_plaintext = true"
+        )
+    };
+    let (alpha, alpha_config) = network("alpha", &account("alpha"), "").await;
+    let (beta, beta_config) = network("beta", &account("beta"), "").await;
+    let config = config_file("refused-login", &(alpha_config + &beta_config));
+    let daemon = spawn(config, &[("XDCC_TEST_PASSWORD", "hunter2")]);
+    // `\0keeper\0hunter2` in base64.
+    let payload = "AGtlZXBlcgBodW50ZXIy";
+
+    let mut refusing = log_in(&alpha, payload).await;
+    refusing
+        .send(format!(":irc.example 904 finder :No hunter2 in {payload}"))
+        .await;
+    refusing.expect_close().await;
+
+    let mut server = log_in(&beta, payload).await;
+    server.send(":irc.example 903 finder :Successful").await;
+    server.expect("CAP END").await;
+    server.welcome("finder").await;
+    server.expect("JOIN #beta-one").await;
+    server.expect("JOIN #beta-two").await;
+
+    kill(&daemon, "-TERM");
+    server.expect("QUIT").await;
+    drop(server);
+    let output = exit(daemon).await;
+
+    let shown = [output.stdout, output.stderr].concat();
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(shown.contains("login refused"), "{shown}");
+    assert!(shown.contains("delay=600s"), "{shown}");
+    assert!(
+        !shown.contains("hunter2") && !shown.contains(payload),
+        "{shown}"
+    );
 }

@@ -136,7 +136,11 @@ async fn never_sends_the_password_without_sasl_plain() {
         (1, "001 finder :Welcome", "welcomed before the login"),
         (2, "421 finder AUTHENTICATE :Unknown", "421 AUTHENTICATE"),
         (2, "AUTHENTICATE abcd", "unexpected challenge"),
-        (2, "902 finder :Account locked", "902: Account locked"),
+        (
+            2,
+            "902 finder :Account locked",
+            "login refused: 902: Account locked",
+        ),
         (2, "904 finder :Failed", "904: Failed"),
         (
             2,
@@ -145,8 +149,12 @@ async fn never_sends_the_password_without_sasl_plain() {
         ),
         (3, "001 finder :Welcome", "welcomed before the login"),
         (3, "901 finder :Logged out", "901: Logged out"),
-        (3, "902 finder :Account locked", "902: Account locked"),
-        (3, "904 finder :Failed", "904: Failed"),
+        (
+            3,
+            "902 finder :Account locked",
+            "login refused: 902: Account locked",
+        ),
+        (3, "904 finder :Failed", "login refused: 904: Failed"),
         (3, "905 finder :Too long", "905: Too long"),
         (3, "906 finder :Aborted", "906: Aborted"),
         (3, "907 finder :Already", "907: Already"),
@@ -162,7 +170,12 @@ async fn never_sends_the_password_without_sasl_plain() {
         server.expect_close().await;
 
         let log = log.0.lock().unwrap();
-        assert!(log.contains("SASL login failed: "), "{reply}: {log}");
+        let refused = reason.starts_with("login refused");
+        assert_eq!(
+            log.contains("SASL login failed: "),
+            !refused,
+            "{reply}: {log}"
+        );
         assert!(log.contains(reason), "{reply}: {log}");
     }
 }
@@ -264,4 +277,43 @@ async fn never_logs_the_account_password() {
     let log = log.0.lock().unwrap();
     let redacted = "904: <redacted> <redacted> <redacted> <redacted>\"";
     assert!(log.contains(redacted), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_ten_minutes_after_a_refused_login() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (mut connections, _stop, _task) = listen(network("refused", "hunter2"), 1024);
+    let mut server = connections.accept().await;
+
+    for _ in 0..2 {
+        negotiate(&mut server, 3).await;
+        server
+            .send(":irc.example 904 finder :No hunter2 here")
+            .await;
+        server.expect_close().await;
+        server = accept_after(&mut connections, 600).await;
+    }
+    // The refusals did not count towards the usual delay.
+    drop(server);
+    accept_after(&mut connections, 10).await;
+
+    let log = log.0.lock().unwrap();
+    let reason = r#"reason="login refused: 904: No <redacted> here""#;
+    assert!(log.contains(reason), "{log}");
+    assert!(log.contains("delay=600s"), "{log}");
+    assert!(!log.contains("hunter2"), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_other_login_failures_with_the_usual_delay() {
+    let (mut connections, _stop, _task) = listen(network("retried", "hunter2"), 1024);
+    let mut server = connections.accept().await;
+
+    for seconds in [10, 20] {
+        negotiate(&mut server, 3).await;
+        server.send(":irc.example 905 finder :Too long").await;
+        server.expect_close().await;
+        server = accept_after(&mut connections, seconds).await;
+    }
 }
