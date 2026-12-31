@@ -168,6 +168,47 @@ async fn accepts_the_token() {
 }
 
 #[tokio::test]
+async fn serves_the_page_without_a_token() {
+    let web = serve("page");
+
+    for (path, kind, start) in [
+        ("/", "text/html", "<!doctype html>"),
+        ("/page.css", "text/css", ":root {"),
+        ("/page.js", "text/javascript", "\"use strict\";"),
+    ] {
+        let answer = call(&web, "GET", path, None).await;
+
+        assert_eq!(answer.status, 200, "{path}");
+        assert!(answer.body.starts_with(start), "{path}");
+        let kind = format!("content-type: {kind}; charset=utf-8");
+        assert!(answer.head.contains(&kind), "{}", answer.head);
+        assert!(answer.head.contains("cache-control: no-cache"), "{path}");
+    }
+}
+
+/// The policy would block the first ones, and names must stay text.
+#[tokio::test]
+async fn keeps_the_page_free_of_inline_code_and_markup_injection() {
+    let web = serve("inline");
+
+    let html = call(&web, "GET", "/", None).await.body;
+    assert_eq!(html.matches("<script").count(), 1);
+    assert!(html.contains("<script src=\"page.js\" defer></script>"));
+    for inline in ["<style", "style=", " onclick=", " onsubmit=", " onload="] {
+        assert!(!html.contains(inline), "{inline}");
+    }
+    let script = call(&web, "GET", "/page.js", None).await.body;
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+    ] {
+        assert!(!script.contains(sink), "{sink}");
+    }
+}
+
+#[tokio::test]
 async fn gives_the_packs_page_by_page() {
     let web = serve("pages");
     record(&web, 1, "Made-up.File.tar");
@@ -221,11 +262,17 @@ async fn refuses_other_routes_and_methods() {
     let web = serve("routes");
     let bearer = format!("Bearer {TOKEN}");
 
-    for path in ["/", "/api", "/nothing", "/api/nothing", "/api/token/"] {
+    for path in [
+        "/api",
+        "/nothing",
+        "/index.html",
+        "/api/nothing",
+        "/api/token/",
+    ] {
         assert_answer(&call(&web, "GET", path, Some(&bearer)).await, 404, "");
     }
     for method in ["POST", "HEAD", "OPTIONS", "DELETE"] {
-        for path in ["/api/token", "/api/packs?q=a"] {
+        for path in ["/", "/page.js", "/api/token", "/api/packs?q=a"] {
             let answer = call(&web, method, path, Some(&bearer)).await;
 
             assert_answer(&answer, 405, "");

@@ -1,4 +1,4 @@
-//! The HTTP API of the web UI. Everything a client sends is hostile.
+//! The web UI and its HTTP API. Everything a client sends is hostile.
 
 use std::convert::Infallible;
 use std::io;
@@ -32,6 +32,22 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
     connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; \
     require-trusted-types-for 'script'";
+
+/// The files of the page, served without a token.
+fn file(path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match path {
+        "/" => (
+            "text/html; charset=utf-8",
+            include_str!("../web/index.html"),
+        ),
+        "/page.css" => ("text/css; charset=utf-8", include_str!("../web/page.css")),
+        "/page.js" => (
+            "text/javascript; charset=utf-8",
+            include_str!("../web/page.js"),
+        ),
+        _ => return None,
+    })
+}
 
 pub struct Server {
     listener: std::net::TcpListener,
@@ -145,6 +161,7 @@ impl Api {
     async fn respond(&self, request: &Request<Incoming>) -> Response<String> {
         let path = request.uri().path();
         let api = path.starts_with("/api/");
+        let file = file(path);
         let mut response = if api && !self.authorized(request) {
             let mut response = failure(StatusCode::UNAUTHORIZED, "invalid_token", None);
             let scheme = HeaderValue::from_static("Bearer");
@@ -152,12 +169,18 @@ impl Api {
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, scheme);
             response
-        } else if !matches!(path, "/api/token" | "/api/packs") {
+        } else if file.is_none() && !matches!(path, "/api/token" | "/api/packs") {
             empty(StatusCode::NOT_FOUND)
         } else if request.method() != Method::GET {
             let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
             let allowed = HeaderValue::from_static("GET");
             response.headers_mut().insert(header::ALLOW, allowed);
+            response
+        } else if let Some((kind, content)) = file {
+            let mut response = Response::new(content.to_owned());
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             response
         } else if path == "/api/token" {
             empty(StatusCode::NO_CONTENT)
