@@ -15,4 +15,4 @@ The daemon needs little of the protocol: split lines, parse the prefix, command 
 ## Consequences
 
 - We own the parser and the handling of server quirks.
-- SASL will be ours to write (story #4).
+- Account login is ours too: SASL PLAIN, and `IDENTIFY` to NickServ for networks without SASL. The operator picks one per network, and the daemon never falls back from one to the other.
