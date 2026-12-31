@@ -6,6 +6,7 @@ Read before working:
 
 - `CONTEXT.md`: the project vocabulary. Use these terms in code, stories and commits.
 - `docs/adr/`: the decisions that hold today. When one changes, update its record instead of adding one that supersedes it. Git keeps the history.
+- `docs/design/`: the design of the web UI.
 - The GitHub issue you are working on, with its comments.
 
 ## How we work
