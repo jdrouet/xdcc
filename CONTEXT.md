@@ -1,0 +1,85 @@
+# XDCC
+
+Finding files offered by bots on IRC and getting them on the user's disk.
+
+## Language
+
+### IRC side
+
+**Network**:
+A group of IRC servers sharing the same users and channels. We hold one connection per network.
+_Avoid_: Server, host
+
+**Channel**:
+A room on a network where bots announce their packs.
+_Avoid_: Room, chan
+
+**Bot**:
+An IRC user that offers packs, identified by its nickname on a network.
+_Avoid_: Sender, peer, seeder
+
+**Announcement**:
+A channel message in which a bot describes one of its packs.
+_Avoid_: Event, ad, listing
+
+**Account**:
+Our registered identity on a network, used to log in.
+_Avoid_: User, login
+
+### Index
+
+**Pack**:
+A file offered by a bot under a pack number. It is identified by its network, bot and pack number, whatever the channel it was announced in.
+_Avoid_: Item, file, release
+
+**Pack number**:
+The number to give a bot to get a pack. A bot can reuse it later for another file.
+_Avoid_: Slot, id
+
+**Last seen**:
+The last time a pack was announced.
+_Avoid_: Updated at
+
+### Getting files
+
+**Download**:
+A user's request to get one pack, from the moment it is asked until the browser has the whole file, or it failed or was cancelled. It remembers the file it was asked for, even if the pack changes afterwards.
+_Avoid_: Job, task
+
+**Offer**:
+A bot's reply to a request, saying how to fetch the file.
+_Avoid_: Send, response
+
+**Transfer**:
+One connection between a bot and the daemon that carries the bytes of a download. A download that is interrupted and resumed has several.
+_Avoid_: Download, stream
+
+**Resume**:
+Continuing a download with a new transfer, from the bytes the browser already has.
+_Avoid_: Retry, restart
+
+**Relay**:
+Passing the bytes of a transfer to the browser as they arrive, without keeping them on the server.
+_Avoid_: Proxy, cache
+
+**Browser storage**:
+The private space of the browser where a download is written until it is complete.
+_Avoid_: Browser fs, cache
+
+**Save**:
+Copying a complete download from the browser storage to the user's disk.
+_Avoid_: Export, download
+
+**Passive transfer**:
+A transfer where the bot connects to us, instead of us connecting to the bot.
+_Avoid_: Reverse DCC
+
+### Programs
+
+**Daemon**:
+The long-running program that holds the connections and the index, relays the downloads, and serves the web UI.
+_Avoid_: Server, listener
+
+**Web UI**:
+The page served by the daemon to search packs and download them.
+_Avoid_: Frontend, client, app
