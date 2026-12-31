@@ -70,7 +70,19 @@ fn loads_an_account() {
         let account = config.networks[0].account.as_ref().unwrap();
         assert_eq!(account.name, "finder");
         assert_eq!(account.password.expose(), "pass word");
+        assert!(account.nickserv.is_none());
     }
+
+    let password = file(&dir, "nickserv", "sesame\n");
+    let account = format!("name = \"finder\"\npassword_file = {password:?}");
+    let nickserv = "[networks.alpha.account.nickserv]\n\
+                    address = \"NickServ@services.host\"\nprefix = \"nickserv!u@host.example\"";
+    let config = load(&dir, &with_account("", &format!("{account}\n{nickserv}"))).unwrap();
+
+    let account = config.networks[0].account.as_ref().unwrap();
+    let nickserv = account.nickserv.as_ref().unwrap();
+    assert_eq!(nickserv.address, "NickServ@services.host");
+    assert_eq!(nickserv.prefix, "nickserv!u@host.example");
 }
 
 #[test]
@@ -100,7 +112,25 @@ fn names_the_problem() {
             .collect::<String>()
     };
 
-    let cases = [
+    let long = file(&dir, "long", &"x".repeat(500));
+    let nickserv = |password: &str, keys: &str| {
+        with_account(
+            "",
+            &format!(
+                "name = \"finder\"\npassword_file = {password:?}\n\
+                 [networks.alpha.account.nickserv]\n{keys}"
+            ),
+        )
+    };
+    let good_address = "address = \"NickServ@services.host\"";
+    let good_prefix = "prefix = \"NickServ!u@host\"";
+    let address =
+        |value: &str| nickserv(&password, &format!("address = \"{value}\"\n{good_prefix}"));
+    let prefix =
+        |value: &str| nickserv(&password, &format!("{good_address}\nprefix = \"{value}\""));
+    let both = format!("{good_address}\n{good_prefix}");
+
+    let mut cases = vec![
         (String::new(), "networks: no network configured"),
         (
             "[networks.alpha]\nhost = \"irc.example\"\nnickname = \"finder\"\n".to_owned(),
@@ -228,7 +258,60 @@ fn names_the_problem() {
             account("colour = 1"),
             "line 10: unknown field, expected one of `name`",
         ),
+        (
+            nickserv(&password, good_address),
+            "line 11: missing field `prefix`",
+        ),
+        (
+            nickserv(&password, good_prefix),
+            "line 11: missing field `address`",
+        ),
+        (
+            nickserv(&password, &format!("{both}\ncolour = 1")),
+            "line 14: unknown field, expected `address` or `prefix`",
+        ),
+        (
+            nickserv(&spaced, &both),
+            "networks.alpha.account.password: must not contain a space with NickServ",
+        ),
+        (
+            nickserv(&long, &both),
+            "networks.alpha.account.password: line longer than 512 bytes",
+        ),
+        (
+            prefix("Other!u@host"),
+            "networks.alpha.account.nickserv.prefix: the nickname differs from the one in address",
+        ),
     ];
+    for value in [
+        "NickServ",
+        "@services.host",
+        "1NickServ@services.host",
+        "NickServ@",
+        "NickServ@a@b",
+        "NickServ@services.host,other",
+        "NickServ@services host",
+    ] {
+        cases.push((
+            address(value),
+            "networks.alpha.account.nickserv.address: not a nickname@server address",
+        ));
+    }
+    for value in [
+        "NickServ",
+        "NickServ@host",
+        "NickServ!u",
+        "!u@host",
+        "NickServ!@host",
+        "NickServ!u@",
+        "NickServ!u @host",
+        "NickServ!u@ho\\u0001st",
+    ] {
+        cases.push((
+            prefix(value),
+            "networks.alpha.account.nickserv.prefix: not a nickname!user@host prefix",
+        ));
+    }
 
     for (content, expected) in cases {
         let error = load(&dir, &content).unwrap_err().to_string();

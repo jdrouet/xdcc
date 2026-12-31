@@ -149,6 +149,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         let mut channels = Channels::new(&self.network.channels);
         loop {
             let wake = channels.wake();
+            let confirm_by = login.as_ref().and_then(Login::deadline);
             // Reading comes last, so that a flooding server cannot starve the rest.
             tokio::select! {
                 biased;
@@ -157,11 +158,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     let _ = timeout(QUIT_LIMIT, self.quit()).await;
                     return Ok(());
                 }
+                () = sleep_until(confirm_by.unwrap_or(deadline)), if confirm_by.is_some() => {
+                    if let Some(pending) = &login {
+                        return Err(pending.expired());
+                    }
+                }
                 () = sleep_until(deadline) => {
                     if registered.is_none() {
-                        return Err(timed_out(match login {
-                            Some(_) => "SASL login timed out",
-                            None => "registration timed out",
+                        // NickServ only comes into play once welcomed.
+                        let sasl = login.is_some() && self.uses_sasl();
+                        return Err(timed_out(if sasl {
+                            "SASL login timed out"
+                        } else {
+                            "registration timed out"
                         }));
                     }
                     if pinged {
@@ -171,7 +180,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     pinged = true;
                     deadline = Instant::now() + PING_LIMIT;
                 }
-                () = sleep_until(wake.unwrap_or(deadline)), if registered.is_some() && wake.is_some() => {
+                () = sleep_until(wake.unwrap_or(deadline)), if registered.is_some() && login.is_none() && wake.is_some() => {
                     self.join_due(&mut channels).await?;
                 }
                 line = self.lines.next() => {
@@ -205,7 +214,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                             let nickname = redact(self.network, &self.nickname);
                             tracing::info!(network = %self.network.name, ?nickname, "registered");
                             deadline = Instant::now() + SILENCE_LIMIT;
-                            self.join_due(&mut channels).await?;
+                            if login.is_none() {
+                                self.join_due(&mut channels).await?;
+                            }
                         }
                         // Once registered, 437 is about a channel.
                         "433" | "436" | "437" if registered.is_none() => {
@@ -227,6 +238,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                 }
             }
         }
+    }
+
+    fn uses_sasl(&self) -> bool {
+        let account = self.network.account.as_ref();
+        account.is_some_and(|account| account.nickserv.is_none())
     }
 
     async fn join_due(&mut self, channels: &mut Channels<'_>) -> io::Result<()> {
@@ -289,7 +305,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         if secret && network.tls.is_none() {
             tracing::warn!(network = %network.name, "sending the password without TLS");
         }
-        if network.account.is_some() {
+        if self.uses_sasl() {
             // Holds the welcome back until `CAP END`.
             self.send("CAP", &["LS", "302"]).await?;
         }
