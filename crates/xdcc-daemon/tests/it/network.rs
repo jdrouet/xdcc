@@ -280,6 +280,7 @@ async fn join(server: &mut FakeServer<DuplexStream>) {
     register(server).await;
     server.welcome("finder").await;
     server.expect("JOIN #one").await;
+    server.send(":finder!f@host.example JOIN #one").await;
 }
 
 /// Accepts the next connection and checks how long the daemon waited for it.
@@ -573,4 +574,249 @@ async fn backs_off_when_the_password_is_refused() {
         "{log}"
     );
     assert!(!log.contains("hunter2"), "{log}");
+}
+
+/// Returns once the daemon has read everything sent so far.
+async fn sync(server: &mut FakeServer<DuplexStream>) {
+    server.send("PING sync").await;
+    server.expect("PONG sync").await;
+}
+
+/// Lets time pass, second by second so that the daemon's timers fire on time, without
+/// the server looking silent.
+async fn pass(server: &mut FakeServer<DuplexStream>, seconds: u64) {
+    for _ in 0..seconds {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        sync(server).await;
+    }
+}
+
+/// Expects a line exactly that long after what was last sent.
+async fn expect_after(server: &mut FakeServer<DuplexStream>, line: &str, seconds: u64) {
+    sync(server).await;
+    let since = Instant::now();
+    pass(server, seconds - 1).await;
+    server.expect(line).await;
+    assert_eq!(since.elapsed(), Duration::from_secs(seconds));
+}
+
+async fn kick(server: &mut FakeServer<DuplexStream>, channel: &str, nickname: &str) {
+    server
+        .send(format!(":op!o@host.example KICK {channel} {nickname} :out"))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_and_retries_a_refused_channel() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+
+    for numeric in ["403", "405", "471", "473", "474", "475", "477"] {
+        let network = network(numeric, None, &[("#one", Some("sesame"))]);
+        let (mut server, _stop, _task) = start(network).await;
+        register(&mut server).await;
+        server.welcome("finder").await;
+        server.expect("JOIN #one sesame").await;
+
+        let refusal = format!(":irc.example {numeric} finder #one :No {numeric} with sesame");
+        server.send(&refusal).await;
+        sync(&mut server).await;
+        // Saying it again neither shortens nor lengthens the wait.
+        pass(&mut server, 10).await;
+        server.send(&refusal).await;
+        expect_after(&mut server, "JOIN #one sesame", 20).await;
+
+        let log = log.0.lock().unwrap();
+        let reason = format!(r#"reason="No {numeric} with <redacted>""#);
+        assert!(log.contains(&reason), "{log}");
+        assert!(log.contains("channel=#one"), "{log}");
+        assert!(log.contains("delay=30s"), "{log}");
+        assert!(!log.contains("delay=60s"), "{log}");
+        assert!(!log.contains("sesame"), "{log}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_refused_channel_does_not_affect_the_others() {
+    let network = network("one-refused", None, &[("#one", None), ("#two", None)]);
+    let (mut server, _stop, _task) = start(network).await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    server.expect("JOIN #one").await;
+    server.expect("JOIN #two").await;
+
+    server
+        .send(":irc.example 473 finder #one :Invite only")
+        .await;
+    server.send(":finder!f@host.example JOIN #two").await;
+
+    expect_after(&mut server, "JOIN #one", 30).await;
+    server.send(":finder!f@host.example JOIN #one").await;
+    pass(&mut server, 120).await;
+    sync(&mut server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_before_rejoining_after_a_kick() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (mut server, _stop, _task) = start(one_channel("kicked")).await;
+    join(&mut server).await;
+
+    kick(&mut server, "#one", "finder").await;
+    expect_after(&mut server, "JOIN #one", 30).await;
+    server.send(":finder!f@host.example JOIN #one").await;
+    server
+        .send(":finder!f@host.example PART #one :forced")
+        .await;
+    expect_after(&mut server, "JOIN #one", 60).await;
+
+    let log = log.0.lock().unwrap();
+    assert!(log.contains(r#"reason="kicked by op: out""#), "{log}");
+    assert!(log.contains(r#"reason="removed: forced""#), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_longer_after_repeated_kicks() {
+    let (mut server, _stop, _task) = start(one_channel("kicked-again")).await;
+    join(&mut server).await;
+
+    for seconds in [30, 60, 120, 240] {
+        kick(&mut server, "#one", "finder").await;
+        kick(&mut server, "#one", "finder").await;
+        expect_after(&mut server, "JOIN #one", seconds).await;
+        server.send(":finder!f@host.example JOIN #one").await;
+    }
+
+    // Ten minutes in the channel start the delays over.
+    sync(&mut server).await;
+    pass(&mut server, 600).await;
+    kick(&mut server, "#one", "finder").await;
+    expect_after(&mut server, "JOIN #one", 30).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ignores_the_kick_of_someone_else() {
+    let (mut server, _stop, _task) = start(one_channel("other-kicked")).await;
+    join(&mut server).await;
+
+    kick(&mut server, "#one", "PackBot").await;
+    server.send(":PackBot!p@host.example PART #one").await;
+    kick(&mut server, "#other", "finder").await;
+    server.send(":finder!f@host.example JOIN #unknown").await;
+    server.send(":finder!f@host.example PART #unknown").await;
+
+    // A rejoin would come before the last answer.
+    pass(&mut server, 120).await;
+    sync(&mut server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn follows_our_nickname_change() {
+    let (mut server, _stop, _task) = start(one_channel("renamed")).await;
+    register(&mut server).await;
+    server.welcome("finde").await;
+    server.expect("JOIN #one").await;
+    server.send(":finde!f@host.example JOIN #one").await;
+
+    kick(&mut server, "#one", "finde").await;
+    expect_after(&mut server, "JOIN #one", 30).await;
+    server.send(":finde!f@host.example JOIN #one").await;
+
+    server.send(":finde!f@host.example NICK :guest").await;
+    kick(&mut server, "#one", "finde").await;
+    pass(&mut server, 120).await;
+    sync(&mut server).await;
+    kick(&mut server, "#one", "guest").await;
+    expect_after(&mut server, "JOIN #one", 60).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_a_join_without_answer() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (mut server, _stop, _task) = start(one_channel("unanswered")).await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    server.expect("JOIN #one").await;
+
+    expect_after(&mut server, "JOIN #one", 60 + 30).await;
+    expect_after(&mut server, "JOIN #one", 60 + 60).await;
+
+    let log = log.0.lock().unwrap();
+    assert!(log.contains(r#"reason="no answer to JOIN""#), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn matches_channels_whatever_their_case() {
+    let network = network("case", None, &[("#Made[1]", None)]);
+    let (mut server, _stop, _task) = start(network).await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    server.expect("JOIN #Made[1]").await;
+
+    server
+        .send(":irc.example 474 finder #made{1} :Banned")
+        .await;
+    expect_after(&mut server, "JOIN #Made[1]", 30).await;
+    // Joined, even when a refusal came first.
+    server
+        .send(":irc.example 474 finder #MADE[1] :Banned")
+        .await;
+    server.send(":FINDER!f@host.example JOIN #MADE{1}").await;
+    pass(&mut server, 120).await;
+    sync(&mut server).await;
+    kick(&mut server, "#made[1]", "Finder").await;
+    expect_after(&mut server, "JOIN #Made[1]", 120).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn paces_rejoins() {
+    let names = ["#1", "#2", "#3", "#4", "#5", "#6"];
+    let network = network("paced-rejoins", None, &names.map(|name| (name, None)));
+    let (mut server, _stop, _task) = start(network).await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    for name in &names[..4] {
+        server.expect(&format!("JOIN {name}")).await;
+    }
+    for name in &names[4..] {
+        server.expect(&format!("JOIN {name}")).await;
+    }
+    for name in names {
+        server
+            .send(format!(":finder!f@host.example JOIN {name}"))
+            .await;
+    }
+
+    for name in names {
+        kick(&mut server, name, "finder").await;
+    }
+    expect_after(&mut server, "JOIN #1", 30).await;
+    let first = Instant::now();
+    for name in &names[1..4] {
+        server.expect(&format!("JOIN {name}")).await;
+    }
+    assert_eq!(first.elapsed(), Duration::ZERO);
+    for (name, seconds) in names[4..].iter().zip([2, 4]) {
+        server.expect(&format!("JOIN {name}")).await;
+        assert_eq!(first.elapsed(), Duration::from_secs(seconds));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn escapes_control_characters_in_logs() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (mut server, _stop, _task) = start(one_channel("control")).await;
+    join(&mut server).await;
+
+    server
+        .send(":op!o@host.example KICK #one finder :\x1b[31mred\r\x03")
+        .await;
+    sync(&mut server).await;
+
+    let log = log.0.lock().unwrap();
+    assert!(log.contains(r"\u{1b}[31mred\r\u{3}"), "{log}");
+    assert!(!log.contains(['\x1b', '\x03', '\r']), "{log:?}");
 }
