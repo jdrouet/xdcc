@@ -26,6 +26,7 @@ pub struct Network {
     pub tls: Option<RootCertStore>,
     pub nickname: String,
     pub password: Option<Secret>,
+    pub account: Option<Account>,
     pub channels: Vec<Channel>,
 }
 
@@ -36,6 +37,12 @@ pub struct Channel {
 }
 
 pub struct Secret(String);
+
+#[derive(Debug)]
+pub struct Account {
+    pub name: String,
+    pub password: Secret,
+}
 
 impl Secret {
     pub fn expose(&self) -> &str {
@@ -93,8 +100,19 @@ struct RawNetwork {
     ca_file: Option<PathBuf>,
     password_env: Option<String>,
     password_file: Option<PathBuf>,
+    account: Option<RawAccount>,
     #[serde(default)]
     channels: Vec<RawChannel>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAccount {
+    name: String,
+    password_env: Option<String>,
+    password_file: Option<PathBuf>,
+    #[serde(default)]
+    allow_plaintext: bool,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +189,10 @@ fn network(name: String, raw: RawNetwork) -> Result<Network, ConfigError> {
         Line::new("PASS", &[password.expose()])
             .map_err(|error| invalid(at("password"), error.to_string()))?;
     }
+    let account = raw
+        .account
+        .map(|raw| account(&at("account"), tls, raw))
+        .transpose()?;
     if raw.channels.is_empty() {
         return Err(invalid(at("channels"), "no channel configured"));
     }
@@ -192,8 +214,31 @@ fn network(name: String, raw: RawNetwork) -> Result<Network, ConfigError> {
         tls: roots,
         nickname: raw.nickname,
         password,
+        account,
         channels,
     })
+}
+
+fn account(at: &str, tls: bool, raw: RawAccount) -> Result<Account, ConfigError> {
+    let name = raw.name;
+    if name.is_empty() || name.contains(|c: char| c == ' ' || c.is_control()) {
+        return Err(invalid(format!("{at}.name"), "not a valid account name"));
+    }
+    let password_path = format!("{at}.password");
+    let password = secret(&password_path, raw.password_env, raw.password_file)?
+        .ok_or_else(|| invalid(&password_path, "no password configured"))?;
+    if password.expose().contains(['\r', '\n', '\0']) {
+        return Err(invalid(
+            password_path,
+            "must not contain a line break or NUL",
+        ));
+    }
+    let problem = match (tls, raw.allow_plaintext) {
+        (false, false) => "must be true to send the password with tls = false",
+        (true, true) => "has no effect with tls = true",
+        _ => return Ok(Account { name, password }),
+    };
+    Err(invalid(format!("{at}.allow_plaintext"), problem))
 }
 
 fn channel(at: &str, raw: RawChannel) -> Result<Channel, ConfigError> {

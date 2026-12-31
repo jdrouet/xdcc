@@ -50,6 +50,29 @@ fn loads_two_networks_with_defaults() {
     assert_eq!(channels, ["&one", "#two"]);
 }
 
+/// A valid network with an account table holding `account`.
+fn with_account(extra: &str, account: &str) -> String {
+    network(extra, "") + &format!("[networks.alpha.account]\n{account}\n")
+}
+
+#[test]
+fn loads_an_account() {
+    let dir = temp_dir("config", "account");
+    let password = file(&dir, "password", "pass word\n");
+    let account = format!("name = \"finder\"\npassword_file = {password:?}");
+
+    for content in [
+        with_account("", &account),
+        with_account("tls = false", &format!("{account}\nallow_plaintext = true")),
+    ] {
+        let config = load(&dir, &content).unwrap();
+
+        let account = config.networks[0].account.as_ref().unwrap();
+        assert_eq!(account.name, "finder");
+        assert_eq!(account.password.expose(), "pass word");
+    }
+}
+
 #[test]
 fn names_the_problem() {
     let dir = temp_dir("config", "problems");
@@ -63,6 +86,10 @@ fn names_the_problem() {
     );
     let missing = dir.join("missing").to_str().unwrap().to_owned();
     let top = |extra: &str| network(extra, "");
+    let password = file(&dir, "password", "sesame\n");
+    let source = format!("password_file = {password:?}");
+    let account = |extra: &str| with_account("", &format!("name = \"finder\"\n{extra}"));
+    let named = |name: &str| with_account("", &format!("name = {name}\n{source}"));
     let with = |key: &str, value: &str| {
         network("", "")
             .lines()
@@ -162,6 +189,45 @@ fn names_the_problem() {
             top("port = \"x\""),
             "line 4: invalid type: string, expected u16",
         ),
+        (
+            account(""),
+            "networks.alpha.account.password: no password configured",
+        ),
+        (
+            account(&format!("password_env = \"A\"\n{source}")),
+            "networks.alpha.account.password: both networks.alpha.account.password_env and \
+             networks.alpha.account.password_file are set",
+        ),
+        (
+            account(&format!("password_file = {empty:?}")),
+            "networks.alpha.account.password_file: the secret is empty",
+        ),
+        (
+            named("\"\""),
+            "networks.alpha.account.name: not a valid account name",
+        ),
+        (
+            named("\"fin der\""),
+            "networks.alpha.account.name: not a valid account name",
+        ),
+        (
+            named("\"fin\\u0000der\""),
+            "networks.alpha.account.name: not a valid account name",
+        ),
+        (
+            with_account("tls = false", &format!("name = \"finder\"\n{source}")),
+            "networks.alpha.account.allow_plaintext: must be true to send the password \
+             with tls = false",
+        ),
+        (
+            account(&format!("{source}\nallow_plaintext = true")),
+            "networks.alpha.account.allow_plaintext: has no effect with tls = true",
+        ),
+        (with_account("", &source), "line 8: missing field `name`"),
+        (
+            account("colour = 1"),
+            "line 10: unknown field, expected one of `name`",
+        ),
     ];
 
     for (content, expected) in cases {
@@ -215,6 +281,18 @@ fn refuses_a_secret_with_a_line_break() {
         error,
         "networks.alpha.channels[0].key: line break or NUL in outgoing text"
     );
+
+    let nul = file(&dir, "nul", "one\0two\n");
+    for secret in [&secret, &nul] {
+        let account = format!("name = \"finder\"\npassword_file = {secret:?}");
+        let error = load(&dir, &with_account("", &account))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "networks.alpha.account.password: must not contain a line break or NUL"
+        );
+    }
 }
 
 #[test]
@@ -225,10 +303,12 @@ fn errors_and_debug_never_show_a_secret() {
 
     let config = load(
         &dir,
-        &network(
+        &(network(
             &format!("password_file = {secret:?}"),
             &format!("key_file = {secret:?}"),
-        ),
+        ) + &format!(
+            "[networks.alpha.account]\nname = \"finder\"\npassword_file = {secret:?}\n"
+        )),
     )
     .unwrap();
     let debug = format!("{config:?}");
@@ -253,6 +333,23 @@ fn errors_and_debug_never_show_a_secret() {
     let mut contents: Vec<_> = mistakes.iter().map(|m| network(m, "")).collect();
     contents.push(network("", &format!("key_file = {spaced:?}")));
     contents.push(network("", "key = \"hunter2\""));
+    for mistake in [
+        "password = \"hunter2\"",
+        "hunter2 = 1",
+        "password_env = \"hunter2\"",
+        "password_file = \"/nowhere/hunter2\"",
+        "allow_plaintext = \"hunter2\"",
+        "password_env = hunter2",
+    ] {
+        contents.push(with_account("", &format!("name = \"finder\"\n{mistake}")));
+    }
+    let source = format!("name = \"finder\"\npassword_file = {secret:?}");
+    contents.push(with_account("tls = false", &source));
+    contents.push(with_account(
+        "",
+        &format!("{source}\nallow_plaintext = true"),
+    ));
+    contents.push(network("account = \"hunter2\"", ""));
     contents.push("networks = \"hunter2\"".to_owned());
     contents.push("[networks]\nalpha = \"hunter2\"".to_owned());
 
