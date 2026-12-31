@@ -282,15 +282,47 @@ async fn refuses_other_routes_and_methods() {
 }
 
 #[tokio::test]
-async fn refuses_a_head_of_32_kib() {
+async fn refuses_a_head_of_64_kib() {
     let web = serve("head");
     let mut request = b"GET /api/token HTTP/1.1\r\nX-Filler: ".to_vec();
-    request.resize(32 * 1024, b'a');
+    request.resize(64 * 1024, b'a');
 
     let response = timeout(REAL_LIMIT, send(web.address, &request)).await;
 
     let response = response.expect("no answer");
     assert!(response.starts_with("HTTP/1.1 431 "), "{response}");
+}
+
+#[tokio::test]
+async fn takes_the_cursor_of_the_longest_name_in_small_pieces() {
+    let web = serve("long-cursor");
+    for number in 1..=49 {
+        record(&web, number, &format!("word.{number:02}"));
+    }
+    // An IRC line is at most 8704 bytes, and each invalid one becomes U+FFFD.
+    record(&web, 50, &format!("word.{}", "\u{fffd}".repeat(8650)));
+    record(&web, 51, "zz.word");
+    let first = get(web.address, "/api/packs?q=word").await;
+    let (_, next) = first.body.split_once("\"next\":\"").unwrap();
+    let path = format!("/api/packs?q=word&after={}", next.trim_end_matches("\"}"));
+    let request = request("GET", &path, Some(&format!("Bearer {TOKEN}")));
+
+    let exchange = async {
+        let mut stream = TcpStream::connect(web.address).await.unwrap();
+        for piece in request.as_bytes().chunks(1024) {
+            stream.write_all(piece).await.unwrap();
+            // Lets the daemon read the piece.
+            tokio::task::yield_now().await;
+        }
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    };
+    let response = timeout(REAL_LIMIT, exchange).await.expect("no answer");
+
+    let answer = answer(&path, &response);
+    assert_eq!(answer.status, 200);
+    assert!(answer.body.contains("\"number\":51,"), "{}", answer.body);
 }
 
 #[tokio::test]

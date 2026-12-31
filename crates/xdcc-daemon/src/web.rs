@@ -25,7 +25,8 @@ use crate::network::stopped;
 use crate::search::{Cursor, MAX_CHARS, MAX_WORDS, Query, QueryError, Reader};
 
 const MAX_CONNECTIONS: usize = 64;
-const MAX_HEAD: usize = 32 * 1024;
+// Above the cursor of the longest file name.
+const MAX_HEAD: usize = 64 * 1024;
 const CONNECTION_LIMIT: Duration = Duration::from_secs(15);
 const SEARCH_LIMIT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
