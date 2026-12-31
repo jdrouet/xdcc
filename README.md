@@ -163,7 +163,63 @@ The daemon recovers on its own:
 
 It sends at most 4 `JOIN` at once, then one every 2 seconds.
 
+### Debian and Ubuntu
+
+The package installs the daemon as a systemd service on 64-bit Intel/AMD or ARM.
+
+Tested on 64-bit ARM, in systemd containers: Debian 12, Debian 13 and Ubuntu 24.04. CI installs, updates, removes and purges it on Ubuntu 24.04, on both architectures.
+
+**Install.** Download the package, check it and install it:
+
+```sh
+url=https://github.com/jdrouet/xdcc/releases/latest/download
+curl -fLO "$url/xdcc-daemon_$(dpkg --print-architecture).deb"
+curl -fLO "$url/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+sudo apt install "./xdcc-daemon_$(dpkg --print-architecture).deb"
+```
+
+Write `xdcc.toml` in the current directory (see [Configuration](#configuration)), then:
+
+```sh
+sudo install -g xdcc -m 640 xdcc.toml /etc/xdcc/xdcc.toml
+sudo systemctl start xdcc-daemon
+```
+
+Secrets, key files, logs and the database are at the same places as with [systemd](#systemd).
+
+**Update.** Download, check and install the newer package as above. The configuration and the index are kept, and the service restarts. An older version refuses a database whose schema a newer one has upgraded.
+
+**Remove.** `sudo apt remove xdcc-daemon` keeps the configuration and the index. `sudo apt purge xdcc-daemon` deletes `/etc/xdcc`, including the keys and certificates you put there, and `/var/lib/xdcc`. The user `xdcc` stays: `sudo userdel xdcc` removes it.
+
+**Coming from the archive.** The package refuses to install over a manual installation. It changes nothing and prints these commands. Run them, then install the package again. Your configuration and index are kept.
+
+```sh
+sudo systemctl disable --now xdcc-daemon
+sudo rm /etc/systemd/system/xdcc-daemon.service /usr/local/bin/xdcc-daemon
+sudo systemctl daemon-reload
+```
+
+If the service is not running after the install, for example because you had disabled it:
+
+```sh
+sudo systemctl enable --now xdcc-daemon
+```
+
+**Going back to the archive.** Run `sudo apt remove xdcc-daemon` first. Download and extract the archive as below, then run only these commands: the user, the configuration and `xdcc.env` already exist.
+
+```sh
+sudo install xdcc-daemon/xdcc-daemon /usr/local/bin/
+sudo install -m 644 xdcc-daemon/xdcc-daemon.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now xdcc-daemon
+```
+
+While this installation is there, `sudo apt purge xdcc-daemon` keeps `/etc/xdcc` and `/var/lib/xdcc`.
+
 ### systemd
+
+These steps use the archive. On Debian and Ubuntu, you can use the [package](#debian-and-ubuntu) instead.
 
 You need a Linux server on 64-bit Intel/AMD or ARM, with systemd 239 or later. Before systemd 245, some sandboxing options are ignored with `Unknown lvalue` warnings, so the protection is weaker. The program is statically linked: it needs no particular libc.
 
@@ -303,7 +359,7 @@ sqlite3 copy/xdcc.db "SELECT network, bot, number, file_name FROM packs ORDER BY
 
 ## Licenses
 
-The licenses of the code linked into the program are in `licenses/` in the archive, and in `/usr/share/doc/xdcc-daemon/` in the image. SQLite is in the public domain. To copy them out of the image:
+The licenses of the code linked into the program are in `licenses/` in the archive, and in `/usr/share/doc/xdcc-daemon/` in the package and the image. SQLite is in the public domain. To copy them out of the image:
 
 ```sh
 id=$(docker create ghcr.io/jdrouet/xdcc)
@@ -325,4 +381,6 @@ To test the Docker image, you need Docker with host networking:
 docker build -t xdcc . && cargo test -p xdcc-daemon --test it -- --ignored
 ```
 
-To release, change the version in `crates/xdcc-daemon/Cargo.toml` and `Cargo.lock`, merge, then push the tag `vX.Y.Z`. The tag publishes the image, and a GitHub release with the programs and their checksums. If a job fails, you can safely re-run the failed jobs within 7 days.
+To build the Debian package from an archive, run `packaging/deb/build.sh <archive> <output.deb>` on Linux of the same architecture, with cargo-deb 3.8.0.
+
+To release, change the version in `crates/xdcc-daemon/Cargo.toml` and `Cargo.lock`, merge, then push the tag `vX.Y.Z`. The tag publishes the image, and a GitHub release with the programs, the Debian packages and their checksums. If a job fails, you can safely re-run the failed jobs within 7 days.

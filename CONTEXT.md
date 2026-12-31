@@ -88,6 +88,10 @@ _Avoid_: Reverse DCC
 The long-running program that holds the connections and the index, relays the downloads, and serves the web UI.
 _Avoid_: Server, listener
 
+**Package**:
+The `.deb` file that installs the daemon on Debian or Ubuntu.
+_Avoid_: Pack (a pack is a file a bot offers)
+
 **Web UI**:
 The page served by the daemon to search packs and download them.
 _Avoid_: Frontend, client, app
