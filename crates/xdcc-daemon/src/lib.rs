@@ -5,6 +5,7 @@ pub mod irc;
 mod login;
 pub mod network;
 pub mod search;
+pub mod web;
 
 use std::io;
 use std::sync::Arc;
@@ -28,11 +29,12 @@ const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 const STORE_LIMIT: Duration = Duration::from_secs(2);
 const PACK_QUEUE: usize = 1024;
 
-/// Connects to every network and indexes the announced packs until `stop` becomes true or
-/// loses its sender. Fails if a task panics.
+/// Connects to every network, indexes the announced packs and serves the web UI until `stop`
+/// becomes true or loses its sender. Fails if a task panics.
 pub async fn run(
     config: Config,
     index: Index,
+    web: Option<web::Server>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), JoinError> {
     let (packs, queue) = mpsc::channel(PACK_QUEUE);
@@ -41,6 +43,9 @@ pub async fn run(
     let mut tasks = JoinSet::new();
     for network in config.networks {
         spawn(&mut tasks, network, packs.clone(), stop.clone());
+    }
+    if let Some(web) = web {
+        tasks.spawn(web.serve(stop.clone()));
     }
     let mut writing = true;
     let mut ended = loop {

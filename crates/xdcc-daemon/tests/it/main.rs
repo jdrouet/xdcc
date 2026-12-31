@@ -8,6 +8,7 @@ mod login;
 mod network;
 mod search;
 mod tls;
+mod web;
 
 /// A directory of its own for each test.
 fn temp_dir(group: &str, test: &str) -> std::path::PathBuf {

@@ -71,7 +71,7 @@ async fn start(
 
     let (stop, stopped) = watch::channel(false);
     let index = Index::open(&dir.join("xdcc.db")).unwrap();
-    let task = tokio::spawn(run(Config::load(&config).unwrap(), index, stopped));
+    let task = tokio::spawn(run(Config::load(&config).unwrap(), index, None, stopped));
     let acceptor = TlsAcceptor::from(Arc::new(server));
     let handshake = timeout(REAL_LIMIT, acceptor.accept(accept(&listener).await));
     let handshake = handshake.await.expect("no handshake");

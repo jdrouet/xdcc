@@ -1,16 +1,20 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Child;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::fake_server::{FakeServer, REAL_LIMIT, accept};
 use crate::temp_dir;
+use crate::web::{TOKEN, answer, get, request};
 
 fn daemon(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xdcc-daemon"))
@@ -462,6 +466,122 @@ async fn stops_when_the_database_cannot_be_opened() {
     assert!(output.stdout.is_empty());
     let shown = String::from_utf8(output.stderr).unwrap();
     assert!(shown.contains("missing/xdcc.db"), "{shown}");
+}
+
+const WEB: &str = "[web]\nlisten = \"127.0.0.1:0\"\ntoken_env = \"XDCC_TEST_TOKEN\"\n";
+
+/// The address the daemon logs, and the whole log once it has exited.
+async fn web_address(daemon: &mut Child) -> (SocketAddr, JoinHandle<String>) {
+    let mut lines = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    let mut log = String::new();
+    let found = async {
+        loop {
+            let line = lines.next_line().await.unwrap().expect("no web address");
+            log.push_str(&line);
+            log.push('\n');
+            if let Some((_, address)) = line.split_once("web UI on http://") {
+                break address.parse().unwrap();
+            }
+        }
+    };
+    let address = timeout(REAL_LIMIT, found).await.expect("no web address");
+    let rest = tokio::spawn(async move {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            log.push_str(&line);
+            log.push('\n');
+        }
+        log
+    });
+    (address, rest)
+}
+
+async fn assert_no_token(output: Output, log: JoinHandle<String>) {
+    let shown = String::from_utf8(output.stdout).unwrap() + &log.await.unwrap();
+    assert!(!shown.contains(TOKEN), "{shown}");
+}
+
+#[tokio::test]
+async fn finds_an_announced_pack_through_the_api() {
+    let (listener, config) = network("alpha", "", "").await;
+    let config = config_file("api", &(WEB.to_owned() + &config));
+    let mut daemon = spawn(config, &[("XDCC_TEST_TOKEN", TOKEN)]);
+    let (address, log) = web_address(&mut daemon).await;
+    let mut server = join(&listener, "alpha").await;
+    announce(&mut server, "#alpha-one", "#1 1x [1M] one.mkv").await;
+
+    // Nothing tells when the pack is stored, so ask until it is.
+    let found = async {
+        loop {
+            let answer = get(address, "/api/packs?q=one").await;
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            if answer.body.contains("\"file_name\":\"one.mkv\"") {
+                break;
+            }
+        }
+    };
+    timeout(REAL_LIMIT, found).await.expect("pack not found");
+
+    let output = terminate(daemon, vec![server]).await;
+    assert_no_token(output, log).await;
+}
+
+#[tokio::test]
+async fn joins_with_the_web_ui_off() {
+    let (listener, config) = network("alpha", "", "").await;
+    let daemon = spawn(config_file("web-off", &config), &[]);
+    let server = join(&listener, "alpha").await;
+
+    let output = terminate(daemon, vec![server]).await;
+
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("web UI off"), "{log}");
+}
+
+#[tokio::test]
+async fn stops_when_the_web_port_is_taken() {
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = taken.local_addr().unwrap();
+    let (_listener, config) = network("alpha", "", "").await;
+    let web = WEB.replace("127.0.0.1:0", &address.to_string());
+    let config = config_file("taken-port", &(web + &config));
+
+    let output = exit(spawn(config, &[("XDCC_TEST_TOKEN", TOKEN)])).await;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let shown = String::from_utf8(output.stderr).unwrap();
+    let expected = format!("cannot listen on {address}: ");
+    assert!(shown.starts_with(&expected), "{shown}");
+    assert!(!shown.contains(TOKEN), "{shown}");
+}
+
+#[tokio::test]
+async fn finishes_a_request_when_stopped() {
+    let (listener, config) = network("alpha", "", "").await;
+    let config = config_file("stopped-request", &(WEB.to_owned() + &config));
+    let mut daemon = spawn(config, &[("XDCC_TEST_TOKEN", TOKEN)]);
+    let (address, log) = web_address(&mut daemon).await;
+    let mut server = join(&listener, "alpha").await;
+    let bearer = format!("Bearer {TOKEN}");
+    let request = request("GET", "/api/token", Some(&bearer));
+    let (start, end) = request.split_at(request.len() / 2);
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(start.as_bytes()).await.unwrap();
+    // Connections are accepted in order, so the first one is being served.
+    assert_eq!(get(address, "/api/token").await.status, 204);
+
+    kill(&daemon, "-TERM");
+    server.expect("QUIT").await;
+    drop(server);
+    stream.write_all(end.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    let read = timeout(REAL_LIMIT, stream.read_to_string(&mut response)).await;
+    read.expect("no answer").unwrap();
+
+    assert_eq!(answer("/api/token", &response).status, 204);
+    let output = exit(daemon).await;
+    assert!(output.status.success(), "{output:?}");
+    assert_no_token(output, log).await;
 }
 
 /// Removes what the image test created, also when it fails.
