@@ -1,4 +1,5 @@
 [licenses]
+allow = ["MIT", "Unicode-3.0"]
 private = { ignore = true }
 
 [sources]
