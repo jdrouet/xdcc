@@ -1,0 +1,40 @@
+[Unit]
+Description=XDCC daemon
+Documentation=https://github.com/jdrouet/xdcc
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=xdcc
+ExecStart=/usr/local/bin/xdcc-daemon /etc/xdcc/xdcc.toml
+EnvironmentFile=-/etc/xdcc/xdcc.env
+StateDirectory=xdcc
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/xdcc
+UMask=0077
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
