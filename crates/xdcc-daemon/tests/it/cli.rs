@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -461,4 +462,88 @@ async fn stops_when_the_database_cannot_be_opened() {
     assert!(output.stdout.is_empty());
     let shown = String::from_utf8(output.stderr).unwrap();
     assert!(shown.contains("missing/xdcc.db"), "{shown}");
+}
+
+/// Removes what the image test created, also when it fails.
+struct Cleanup {
+    containers: [String; 2],
+    volume: String,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let remove = |args: &[&str]| drop(Command::new("docker").args(args).output());
+        for container in &self.containers {
+            remove(&["rm", "-f", container]);
+        }
+        remove(&["volume", "rm", &self.volume]);
+    }
+}
+
+async fn docker(args: &[&str]) -> String {
+    let command = tokio::process::Command::new("docker")
+        .args(args)
+        .kill_on_drop(true)
+        .output();
+    let output = timeout(REAL_LIMIT, command).await;
+    let output = output.expect("docker did not answer").unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The daemon in a container, in the foreground so that its exit status is ours.
+fn run_image(container: &str, volume: &str, config: &Path) -> Child {
+    tokio::process::Command::new("docker")
+        .args(["run", "--name", container, "--network", "host"])
+        .args(["-v", &format!("{volume}:/data")])
+        .args(["-v", &format!("{}:/etc/xdcc.toml:ro", config.display())])
+        .arg("xdcc")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+async fn stop_image(container: &str, daemon: Child, mut server: FakeServer<TcpStream>) {
+    let stop = async {
+        server.expect("QUIT").await;
+        drop(server);
+    };
+    let args = ["stop", container];
+    tokio::join!(docker(&args), stop);
+
+    let status = exit(daemon).await.status;
+    assert!(status.success(), "{status}");
+}
+
+#[tokio::test]
+#[ignore = "needs the xdcc Docker image"]
+async fn the_image_keeps_the_index_and_quits_on_stop() {
+    let user = docker(&["image", "inspect", "-f", "{{.Config.User}}", "xdcc"]).await;
+    assert_eq!(user.trim(), "65532");
+
+    let (listener, config) = network("alpha", "", "").await;
+    let config = config_file("image", &config);
+    // The image runs as another user.
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    let id = std::process::id();
+    let cleanup = Cleanup {
+        containers: [format!("xdcc-test-{id}-1"), format!("xdcc-test-{id}-2")],
+        volume: format!("xdcc-test-{id}"),
+    };
+    let [first, second] = &cleanup.containers;
+
+    let daemon = run_image(first, &cleanup.volume, &config);
+    let mut server = join(&listener, "alpha").await;
+    announce(&mut server, "#alpha-one", "#1 1x [1M] one.mkv").await;
+    sync(&mut server).await;
+    stop_image(first, daemon, server).await;
+    docker(&["rm", first]).await;
+
+    let daemon = run_image(second, &cleanup.volume, &config);
+    let server = join(&listener, "alpha").await;
+    stop_image(second, daemon, server).await;
+
+    let dir = config.parent().unwrap().display().to_string();
+    docker(&["cp", &format!("{second}:/data/."), &dir]).await;
+    assert_eq!(stored(&config).0, [row("alpha", 1, "one.mkv")]);
 }
