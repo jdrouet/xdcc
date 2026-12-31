@@ -70,7 +70,7 @@ where
 }
 
 // Not inlined: the guard `wait_for` returns would make the session future not `Send`.
-async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|&stop| stop).await;
 }
 

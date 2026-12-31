@@ -3,14 +3,23 @@
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use xdcc_daemon::irc::LineReader;
 
-const LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+const VIRTUAL_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+pub const REAL_LIMIT: Duration = Duration::from_secs(10);
 
 pub struct FakeServer<S> {
     lines: LineReader<ReadHalf<S>>,
     writer: WriteHalf<S>,
+    limit: Duration,
+}
+
+/// Accepts a connection on a real socket.
+pub async fn accept(listener: &TcpListener) -> TcpStream {
+    let accepted = timeout(REAL_LIMIT, listener.accept()).await;
+    accepted.expect("no connection").unwrap().0
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> FakeServer<S> {
@@ -19,12 +28,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeServer<S> {
         Self {
             lines: LineReader::new(reader),
             writer,
+            limit: VIRTUAL_LIMIT,
+        }
+    }
+
+    /// For a test on a real clock.
+    pub fn real_time(stream: S) -> Self {
+        Self {
+            limit: REAL_LIMIT,
+            ..Self::new(stream)
         }
     }
 
     /// The next line of the client, or `None` once it closed the connection.
     async fn next(&mut self) -> Option<String> {
-        let line = timeout(LIMIT, self.lines.next())
+        let line = timeout(self.limit, self.lines.next())
             .await
             .expect("nothing from the client")
             .unwrap();
