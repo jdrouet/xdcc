@@ -546,4 +546,38 @@ async fn the_image_keeps_the_index_and_quits_on_stop() {
     let dir = config.parent().unwrap().display().to_string();
     docker(&["cp", &format!("{second}:/data/."), &dir]).await;
     assert_eq!(stored(&config).0, [row("alpha", 1, "one.mkv")]);
+
+    let docs = config.with_file_name("xdcc-daemon");
+    // Left by an earlier run.
+    let _ = fs::remove_dir_all(&docs);
+    docker(&["cp", &format!("{second}:/usr/share/doc/xdcc-daemon"), &dir]).await;
+    assert_licenses(&docs);
+}
+
+fn assert_licenses(docs: &Path) {
+    let license = fs::read_to_string(docs.join("LICENSE")).unwrap();
+    assert_eq!(license, include_str!("../../../../LICENSE"));
+
+    let licenses = docs.join("licenses");
+    let aws = fs::read_dir(&licenses)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains("aws-lc-sys-"))
+        .expect("no aws-lc-sys licenses");
+    let aws = fs::read_to_string(aws.join("LICENSE")).unwrap();
+    assert!(aws.contains("The OpenSSL Project"), "{aws}");
+
+    for file in [
+        "musl/COPYRIGHT",
+        "rust/COPYRIGHT.html.gz",
+        "rust/MIT.txt",
+        "rust/Apache-2.0.txt",
+        "rust/BSD-2-Clause.txt",
+        "rust/Unicode-3.0.txt",
+        "rust/LLVM-exception.txt",
+        "rust/NCSA.txt",
+    ] {
+        let size = fs::metadata(licenses.join(file)).map(|data| data.len());
+        assert!(size.is_ok_and(|size| size > 0), "{file}");
+    }
 }
