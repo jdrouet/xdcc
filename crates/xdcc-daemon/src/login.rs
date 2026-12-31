@@ -1,17 +1,35 @@
-//! Logs in to an account with SASL PLAIN, one message of the server at a time.
+//! Logs in to an account with SASL PLAIN or with NickServ, one message of the server at a time.
 
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::io;
+use std::time::Duration;
 
-use crate::config::{Account, Secret};
-use crate::irc::{Line, Message};
+use tokio::time::Instant;
+
+use crate::config::{Account, NickServ};
+use crate::irc::{Line, Message, same_name};
 
 // The longest `AUTHENTICATE` parameter.
 const CHUNK: usize = 400;
+const CONFIRMATION_LIMIT: Duration = Duration::from_secs(30);
+const CONFIRMATIONS: [&str; 3] = [
+    "you are now identified",
+    "password accepted",
+    "you are now logged in",
+];
+const REFUSALS: [&str; 7] = [
+    "invalid password",
+    "password incorrect",
+    "incorrect password",
+    "authentication failed",
+    "isn't registered",
+    "is not registered",
+    "is not a registered",
+];
 
-pub(crate) struct Login {
-    payload: Secret,
+pub(crate) struct Login<'a> {
+    account: &'a Account,
     step: Step,
 }
 
@@ -37,6 +55,13 @@ enum Step {
     Acknowledgement,
     Challenge,
     Result,
+    /// The welcome, before identifying with NickServ.
+    Welcome,
+    Confirmation {
+        deadline: Instant,
+        /// The last thing NickServ said.
+        heard: Option<String>,
+    },
     Nothing,
 }
 
@@ -49,14 +74,34 @@ pub(crate) fn chunks(payload: &str) -> impl Iterator<Item = &str> {
         .filter_map(|chunk| std::str::from_utf8(chunk).ok())
 }
 
-impl Login {
-    pub(crate) fn new(account: &Account) -> Self {
-        Self {
-            payload: account.sasl_plain(),
-            step: Step::Capabilities {
+impl<'a> Login<'a> {
+    pub(crate) fn new(account: &'a Account) -> Self {
+        let step = match account.nickserv {
+            Some(_) => Step::Welcome,
+            None => Step::Capabilities {
                 sasl: false,
                 plain: false,
             },
+        };
+        Self { account, step }
+    }
+
+    /// When to stop waiting for NickServ.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        match self.step {
+            Step::Confirmation { deadline, .. } => Some(deadline),
+            _ => None,
+        }
+    }
+
+    /// Why the login failed, once the deadline has passed.
+    pub(crate) fn expired(&self) -> io::Error {
+        match &self.step {
+            // It answered, most likely with a refusal in words we don't know.
+            Step::Confirmation {
+                heard: Some(text), ..
+            } => refused(format!("NickServ did not confirm: {text}")),
+            _ => nickserv_failed("NickServ did not answer"),
         }
     }
 
@@ -66,6 +111,9 @@ impl Login {
 
     /// The lines to send in answer to `message`, or why the login failed.
     pub(crate) fn handle(&mut self, message: &Message) -> io::Result<Vec<Line>> {
+        if let Some(nickserv) = &self.account.nickserv {
+            return self.identify(nickserv, message);
+        }
         let param = |at: usize| message.params.get(at).map_or("", String::as_str);
         let reason = message.params.last().map_or("", String::as_str);
         let command = message.command.as_str();
@@ -147,8 +195,58 @@ impl Login {
         }
     }
 
+    fn identify(&mut self, nickserv: &NickServ, message: &Message) -> io::Result<Vec<Line>> {
+        let param = |at: usize| message.params.get(at).map_or("", String::as_str);
+        let text = message.params.last().map_or("", String::as_str);
+        let command = message.command.as_str();
+        let address = nickserv.address.as_str();
+        let nickname = address.split_once('@').map_or(address, |(nick, _)| nick);
+        match &mut self.step {
+            Step::Welcome if command == "001" => {
+                self.step = Step::Confirmation {
+                    deadline: Instant::now() + CONFIRMATION_LIMIT,
+                    heard: None,
+                };
+                let line = self.account.identify(address).map_err(io::Error::other)?;
+                return Ok(vec![line]);
+            }
+            Step::Confirmation { heard, .. } => match command {
+                "900" => self.step = Step::Nothing,
+                "NOTICE" | "PRIVMSG"
+                    if message
+                        .sender()
+                        .is_some_and(|sender| same_name(sender, nickname)) =>
+                {
+                    if message.prefix.as_ref() == Some(&nickserv.prefix) {
+                        // Services put bold and colour codes around words.
+                        let mut said = text.to_ascii_lowercase();
+                        said.retain(|c| !c.is_control());
+                        if REFUSALS.iter().any(|phrase| said.contains(phrase)) {
+                            return Err(refused(format!("NickServ: {text}")));
+                        }
+                        if CONFIRMATIONS.iter().any(|phrase| said.contains(phrase)) {
+                            self.step = Step::Nothing;
+                            return Ok(Vec::new());
+                        }
+                    }
+                    *heard = Some(text.to_owned());
+                }
+                numeric
+                    if matches!(numeric.parse(), Ok(400..=599_u16))
+                        && (same_name(param(1), address) || same_name(param(1), nickname)) =>
+                {
+                    return Err(nickserv_failed(format!("{numeric}: {text}")));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(Vec::new())
+    }
+
     fn answer(&self) -> io::Result<Vec<Line>> {
-        let payload = self.payload.expose();
+        let payload = self.account.sasl_plain();
+        let payload = payload.expose();
         let mut lines = chunks(payload)
             .map(|chunk| line("AUTHENTICATE", &[chunk]))
             .collect::<io::Result<Vec<_>>>()?;
@@ -170,4 +268,8 @@ fn failed(why: impl Display) -> io::Error {
 
 fn refused(why: String) -> io::Error {
     io::Error::other(LoginRefused(why))
+}
+
+fn nickserv_failed(why: impl Display) -> io::Error {
+    io::Error::other(format!("NickServ login failed: {why}"))
 }

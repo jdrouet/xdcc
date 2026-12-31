@@ -580,14 +580,14 @@ async fn backs_off_when_the_password_is_refused() {
 }
 
 /// Returns once the daemon has read everything sent so far.
-async fn sync(server: &mut FakeServer<DuplexStream>) {
+pub(crate) async fn sync(server: &mut FakeServer<DuplexStream>) {
     server.send("PING sync").await;
     server.expect("PONG sync").await;
 }
 
 /// Lets time pass, second by second so that the daemon's timers fire on time, without
 /// the server looking silent.
-async fn pass(server: &mut FakeServer<DuplexStream>, seconds: u64) {
+pub(crate) async fn pass(server: &mut FakeServer<DuplexStream>, seconds: u64) {
     for _ in 0..seconds {
         tokio::time::advance(Duration::from_secs(1)).await;
         sync(server).await;

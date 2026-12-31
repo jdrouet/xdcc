@@ -7,11 +7,26 @@ use tokio::time::Instant;
 use xdcc_daemon::config::{Config, Network};
 
 use crate::fake_server::FakeServer;
-use crate::network::{Log, accept_after, listen, refuse_nickname, register, start};
+use crate::network::{Log, accept_after, listen, pass, refuse_nickname, register, start, sync};
 use crate::temp_dir;
+
+const PREFIX: &str = "NickServ!NickServ@services.host";
 
 /// A network with one channel and an account.
 fn network(test: &str, password: &str) -> Network {
+    load(test, password, "")
+}
+
+/// The same, on a network where NickServ logs in.
+fn nickserv_network(test: &str) -> Network {
+    let nickserv = format!(
+        "[networks.alpha.account.nickserv]\n\
+         address = \"NickServ@services.host\"\nprefix = \"{PREFIX}\"\n"
+    );
+    load(test, "hunter2", &nickserv)
+}
+
+fn load(test: &str, password: &str, nickserv: &str) -> Network {
     let dir = temp_dir("login", test);
     let secret = dir.join("password");
     fs::write(&secret, password).unwrap();
@@ -20,7 +35,7 @@ fn network(test: &str, password: &str) -> Network {
         &config,
         format!(
             "[networks.alpha]\nhost = \"irc.example\"\nnickname = \"finder\"\n\
-             [networks.alpha.account]\nname = \"keeper\"\npassword_file = {secret:?}\n\
+             [networks.alpha.account]\nname = \"keeper\"\npassword_file = {secret:?}\n{nickserv}\
              [[networks.alpha.channels]]\nname = \"#one\"\n"
         ),
     )
@@ -315,5 +330,179 @@ async fn retries_other_login_failures_with_the_usual_delay() {
         server.send(":irc.example 905 finder :Too long").await;
         server.expect_close().await;
         server = accept_after(&mut connections, seconds).await;
+    }
+}
+
+/// Registers without `CAP`, is welcomed and sends its password to NickServ.
+async fn identify(server: &mut FakeServer<DuplexStream>, nickname: &str) {
+    server.welcome(nickname).await;
+    server
+        .expect("PRIVMSG NickServ@services.host :IDENTIFY keeper hunter2")
+        .await;
+}
+
+async fn notice(server: &mut FakeServer<DuplexStream>, prefix: &str, text: &str) {
+    server
+        .send(format!(":{prefix} NOTICE finder :{text}"))
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn identifies_with_nickserv_before_joining() {
+    let confirmations = [
+        ":irc.example 900 finder finder!f@host.example keeper :Logged in".to_owned(),
+        format!(":{PREFIX} NOTICE finder :You are now identified for \x02keeper\x02."),
+        format!(":{PREFIX} NOTICE finder :Password accepted - you are now recognized."),
+        format!(":{PREFIX} PRIVMSG finder :You are now \x02LOGGED IN\x02 as keeper."),
+    ];
+    for (index, confirmation) in confirmations.into_iter().enumerate() {
+        let network = nickserv_network(&format!("confirmed{index}"));
+        let (mut server, _stop, _task) = start(network).await;
+        register(&mut server).await;
+        identify(&mut server, "finder").await;
+        // A second welcome neither identifies again nor joins.
+        server.welcome("finder").await;
+        pass(&mut server, 20).await;
+
+        server.send(confirmation).await;
+        server.expect("JOIN #one").await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ignores_a_confirmation_from_someone_else() {
+    let (mut server, _stop, _task) = start(nickserv_network("impostor")).await;
+    register(&mut server).await;
+    let confirmation = "You are now identified for keeper.";
+    // Too early: nothing was asked yet.
+    notice(&mut server, PREFIX, confirmation).await;
+    server
+        .send(":irc.example 900 finder * keeper :Logged in")
+        .await;
+    identify(&mut server, "finder").await;
+
+    for prefix in [
+        "NickServ!someone@services.host",
+        "NickServ!NickServ@elsewhere.example",
+        "nickserv!NickServ@services.host",
+        "ChanServ!NickServ@services.host",
+        "irc.example",
+    ] {
+        notice(&mut server, prefix, confirmation).await;
+    }
+    server.send(":irc.example MODE finder +r").await;
+    sync(&mut server).await;
+
+    notice(&mut server, PREFIX, confirmation).await;
+    server.expect("JOIN #one").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_ten_minutes_when_nickserv_refuses() {
+    let replies = [
+        ("Invalid password for \x02keeper\x02.", 0),
+        ("Password incorrect.", 0),
+        ("Incorrect password", 0),
+        ("Authentication failed.", 0),
+        ("\x02keeper\x02 isn't registered.", 0),
+        ("Your nick is not registered.", 0),
+        ("keeper is not a registered nickname.", 0),
+        ("Nope.", 30),
+    ];
+    for (index, (reply, seconds)) in replies.into_iter().enumerate() {
+        let log = Log::default();
+        let _guard = tracing::subscriber::set_default(log.clone());
+        let network = nickserv_network(&format!("denied{index}"));
+        let (mut connections, _stop, _task) = listen(network, 1024);
+        let mut server = connections.accept().await;
+        register(&mut server).await;
+        identify(&mut server, "finder").await;
+        let asked = Instant::now();
+
+        notice(&mut server, PREFIX, reply).await;
+        server.expect_close().await;
+        assert_eq!(asked.elapsed(), Duration::from_secs(seconds), "{reply}");
+        accept_after(&mut connections, 600).await;
+
+        let log = log.0.lock().unwrap();
+        assert!(log.contains("login refused: NickServ"), "{reply}: {log}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_when_nickserv_is_away() {
+    for target in ["NickServ", "nickserv@services.host"] {
+        let network = nickserv_network(&format!("missing-{target}"));
+        let (mut connections, _stop, _task) = listen(network, 1024);
+        let mut server = connections.accept().await;
+        register(&mut server).await;
+        identify(&mut server, "finder").await;
+        let asked = Instant::now();
+
+        server
+            .send(format!(":irc.example 401 finder {target} :No such nick"))
+            .await;
+        server.expect_close().await;
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        accept_after(&mut connections, 10).await;
+    }
+
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (mut connections, _stop, _task) = listen(nickserv_network("silent-service"), 1024);
+    let mut server = connections.accept().await;
+    register(&mut server).await;
+    identify(&mut server, "finder").await;
+    let asked = Instant::now();
+
+    pass(&mut server, 29).await;
+    server.expect_close().await;
+    assert_eq!(asked.elapsed(), Duration::from_secs(30));
+    accept_after(&mut connections, 10).await;
+    let log = log.0.lock().unwrap();
+    assert!(log.contains("NickServ did not answer"), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn identifies_the_account_with_a_fallback_nickname() {
+    let (mut server, _stop, _task) = start(nickserv_network("other-nickname")).await;
+    register(&mut server).await;
+    refuse_nickname(&mut server, "433").await;
+    server.expect("NICK finder1").await;
+
+    identify(&mut server, "finder1").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn identifies_again_after_a_reconnect() {
+    let (mut connections, _stop, _task) = listen(nickserv_network("identified-again"), 1024);
+    let mut server = connections.accept().await;
+    register(&mut server).await;
+    identify(&mut server, "finder").await;
+    notice(&mut server, PREFIX, "Password accepted").await;
+    server.expect("JOIN #one").await;
+    drop(server);
+
+    let mut server = accept_after(&mut connections, 10).await;
+
+    register(&mut server).await;
+    identify(&mut server, "finder").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn never_logs_the_password_nickserv_repeats() {
+    for reply in ["Invalid password: hunter2", "What is \x02hunter2\x02?"] {
+        let log = Log::default();
+        let _guard = tracing::subscriber::set_default(log.clone());
+        let (mut server, _stop, _task) = start(nickserv_network("repeated")).await;
+        register(&mut server).await;
+        identify(&mut server, "finder").await;
+
+        notice(&mut server, PREFIX, reply).await;
+        server.expect_close().await;
+
+        let log = log.0.lock().unwrap();
+        assert!(log.contains("<redacted>"), "{log}");
+        assert!(!log.contains("hunter2"), "{log}");
     }
 }

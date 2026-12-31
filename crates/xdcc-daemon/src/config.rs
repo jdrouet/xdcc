@@ -11,7 +11,7 @@ use tokio_rustls::rustls::RootCertStore;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 
-use crate::irc::{Line, same_name};
+use crate::irc::{InvalidLine, Line, same_name};
 
 #[derive(Debug)]
 pub struct Config {
@@ -43,9 +43,24 @@ pub struct Secret(String);
 pub struct Account {
     pub name: String,
     pub password: Secret,
+    /// How to log in on a network without SASL.
+    pub nickserv: Option<NickServ>,
+}
+
+#[derive(Debug)]
+pub struct NickServ {
+    /// `nickname@server`, where the password goes.
+    pub address: String,
+    /// `nickname!user@host`, the only sender to believe.
+    pub prefix: String,
 }
 
 impl Account {
+    pub(crate) fn identify(&self, address: &str) -> Result<Line, InvalidLine> {
+        let text = format!("IDENTIFY {} {}", self.name, self.password.expose());
+        Line::new("PRIVMSG", &[address, &text])
+    }
+
     /// What SASL PLAIN sends to log in.
     pub fn sasl_plain(&self) -> Secret {
         let message = format!("\0{}\0{}", self.name, self.password.expose());
@@ -122,6 +137,14 @@ struct RawAccount {
     password_file: Option<PathBuf>,
     #[serde(default)]
     allow_plaintext: bool,
+    nickserv: Option<RawNickServ>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNickServ {
+    address: String,
+    prefix: String,
 }
 
 #[derive(Deserialize)]
@@ -243,11 +266,67 @@ fn account(at: &str, tls: bool, raw: RawAccount) -> Result<Account, ConfigError>
         ));
     }
     let problem = match (tls, raw.allow_plaintext) {
-        (false, false) => "must be true to send the password with tls = false",
-        (true, true) => "has no effect with tls = true",
-        _ => return Ok(Account { name, password }),
+        (false, false) => Some("must be true to send the password with tls = false"),
+        (true, true) => Some("has no effect with tls = true"),
+        _ => None,
     };
-    Err(invalid(format!("{at}.allow_plaintext"), problem))
+    if let Some(problem) = problem {
+        return Err(invalid(format!("{at}.allow_plaintext"), problem));
+    }
+    let nickserv = raw
+        .nickserv
+        .map(|raw| nickserv(&format!("{at}.nickserv"), raw))
+        .transpose()?;
+    let account = Account {
+        name,
+        password,
+        nickserv,
+    };
+    if let Some(nickserv) = &account.nickserv {
+        if account.password.expose().contains(' ') {
+            return Err(invalid(
+                password_path,
+                "must not contain a space with NickServ",
+            ));
+        }
+        account
+            .identify(&nickserv.address)
+            .map_err(|error| invalid(password_path, error.to_string()))?;
+    }
+    Ok(account)
+}
+
+fn nickserv(at: &str, raw: RawNickServ) -> Result<NickServ, ConfigError> {
+    let RawNickServ { address, prefix } = raw;
+    let server = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    let Some((nickname, _)) = address.split_once('@').filter(|(nickname, host)| {
+        valid_nickname(nickname) && !host.is_empty() && host.bytes().all(server)
+    }) else {
+        return Err(invalid(
+            format!("{at}.address"),
+            "not a nickname@server address",
+        ));
+    };
+    let part =
+        |text: &str| !text.is_empty() && !text.contains(|c: char| c == ' ' || c.is_control());
+    let Some((sender, _)) = prefix.split_once('!').filter(|(sender, rest)| {
+        part(sender)
+            && rest
+                .split_once('@')
+                .is_some_and(|(user, host)| part(user) && part(host))
+    }) else {
+        return Err(invalid(
+            format!("{at}.prefix"),
+            "not a nickname!user@host prefix",
+        ));
+    };
+    if !same_name(sender, nickname) {
+        return Err(invalid(
+            format!("{at}.prefix"),
+            "the nickname differs from the one in address",
+        ));
+    }
+    Ok(NickServ { address, prefix })
 }
 
 fn channel(at: &str, raw: RawChannel) -> Result<Channel, ConfigError> {
