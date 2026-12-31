@@ -163,6 +163,59 @@ The daemon recovers on its own:
 
 It sends at most 4 `JOIN` at once, then one every 2 seconds.
 
+### Docker
+
+The image `ghcr.io/jdrouet/xdcc` runs on 64-bit Intel/AMD and ARM. Here is a `compose.yaml`:
+
+```yaml
+services:
+  xdcc:
+    image: ghcr.io/jdrouet/xdcc:latest
+    restart: unless-stopped
+    env_file: xdcc.env
+    volumes:
+      - ./xdcc.toml:/etc/xdcc.toml:ro
+      - index:/data
+
+volumes:
+  index:
+```
+
+Before the first start, create `xdcc.toml` (see [Configuration](#configuration)) and `xdcc.env` next to it. `xdcc.env` may be empty. If `xdcc.toml` is missing, Docker creates a directory in its place.
+
+```sh
+docker compose up -d
+docker compose logs -f
+docker compose pull && docker compose up -d  # update
+```
+
+No port is needed. Stopping the container sends `SIGTERM`, and the daemon sends `QUIT` within Docker's default 10 seconds.
+
+**Secrets.** The `*_env` keys read variables from `xdcc.env`, one `NAME='value'` per line. The single quotes stop Compose from expanding `$`. `xdcc.env` can have mode 600.
+
+**Files.** The daemon runs as user 65532. That user must be able to read `xdcc.toml` and every file named by a `*_file` or `ca_file` key. Mount each of those files too, and use its path inside the container, as an absolute path, in the configuration.
+
+**Database.** Leave `database` out, or keep it relative: the working directory is `/data`. A database outside `/data` is lost with the container.
+
+**Volumes.** The named volume works as is. To use a host directory instead (`./data:/data`), first create it and give it to the user of the image:
+
+```sh
+mkdir data && sudo chown 65532:65532 data
+```
+
+The `xdcc.db-wal` and `xdcc.db-shm` files are in the same directory as the database. `docker compose down -v` deletes the named volume, and the index with it.
+
+**Reading the index.** Copy `/data` out of the stopped container into a directory that does not exist yet, then run `sqlite3` on the copy:
+
+```sh
+docker compose stop
+docker compose cp xdcc:/data ./copy
+docker compose start
+sqlite3 copy/xdcc.db "SELECT network, bot, number, file_name FROM packs ORDER BY last_seen DESC LIMIT 20"
+```
+
+**Tags.** `X.Y.Z` is one version, `latest` is the last release published. An older version refuses a database whose schema a newer one has upgraded.
+
 ## Contributing
 
 Install [rustup](https://rustup.rs), [cargo-nextest](https://nexte.st) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), then run the gate from [AGENTS.md](AGENTS.md#gate).
@@ -170,3 +223,11 @@ Install [rustup](https://rustup.rs), [cargo-nextest](https://nexte.st) and [carg
 - [AGENTS.md](AGENTS.md): how we work, definition of done, code rules
 - [CONTEXT.md](CONTEXT.md): vocabulary
 - [docs/adr](docs/adr): decisions
+
+To test the Docker image, you need Docker with host networking:
+
+```sh
+docker build -t xdcc . && cargo test -p xdcc-daemon --test it -- --ignored
+```
+
+To release, change the version in `crates/xdcc-daemon/Cargo.toml` and `Cargo.lock`, merge, then push the tag `vX.Y.Z`.
