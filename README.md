@@ -299,7 +299,7 @@ docker compose start
 sqlite3 copy/xdcc.db "SELECT network, bot, number, file_name FROM packs ORDER BY last_seen DESC LIMIT 20"
 ```
 
-**Tags.** `X.Y.Z` is one version, `latest` is the last release published. An older version refuses a database whose schema a newer one has upgraded.
+**Tags.** `X.Y.Z` is one version, `latest` is the highest version published. An older version refuses a database whose schema a newer one has upgraded.
 
 ## Licenses
 
