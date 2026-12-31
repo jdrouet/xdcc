@@ -19,7 +19,7 @@ The secret some channels ask for when joining.
 _Avoid_: Channel password
 
 **Bot**:
-An IRC user that offers packs, identified by its nickname on a network.
+An IRC user that offers packs, identified by its nickname on a network. Nicknames that differ only by case, by the rules of the network, are the same bot.
 _Avoid_: Sender, peer, seeder
 
 **Announcement**:
@@ -37,7 +37,7 @@ _Avoid_: Username, handle
 ### Index
 
 **Pack**:
-A file offered by a bot under a pack number. It is identified by its network, bot and pack number, whatever the channel it was announced in.
+A file offered by a bot under a pack number. It is identified by its network, bot and pack number, whatever the channel it was announced in. Its announced size is approximate.
 _Avoid_: Item, file, release
 
 **Pack number**:
