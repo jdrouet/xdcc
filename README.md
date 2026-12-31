@@ -165,11 +165,11 @@ It sends at most 4 `JOIN` at once, then one every 2 seconds.
 
 ### systemd
 
-You need a Linux server on 64-bit Intel/AMD or ARM, with systemd 235 or later. Before systemd 245, some sandboxing options are ignored with `Unknown lvalue` warnings, so the protection is weaker. The program is statically linked: it needs no particular libc.
+You need a Linux server on 64-bit Intel/AMD or ARM, with systemd 239 or later. Before systemd 245, some sandboxing options are ignored with `Unknown lvalue` warnings, so the protection is weaker. The program is statically linked: it needs no particular libc.
 
 Tested on 64-bit ARM:
 
-- as a systemd service: Debian 12,
+- as a systemd service: Debian 12 and Rocky Linux 9,
 - program only: Debian 11 and 13, Ubuntu 20.04, Rocky Linux 8 and 9, Fedora 45, Alpine 3.18.
 
 **Download** the archive, check it and extract it:
