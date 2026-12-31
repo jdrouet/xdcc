@@ -10,7 +10,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::config::{Account, Channel, Network, Secret};
 use crate::irc::{Line, LineReader, Message, same_name};
-use crate::login::{self, Login};
+use crate::login::{self, Login, LoginRefused};
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 const REGISTRATION_LIMIT: Duration = Duration::from_secs(60);
@@ -50,7 +50,12 @@ pub async fn stay_connected<S, F, Fut>(
         if registered.is_some_and(|since: Instant| since.elapsed() >= STABLE_AFTER) {
             backoff.reset();
         }
-        let delay = backoff.next_delay();
+        let refused = error.get_ref().is_some_and(|e| e.is::<LoginRefused>());
+        let delay = if refused {
+            RECONNECT_MAX
+        } else {
+            backoff.next_delay()
+        };
         let reason = redact(&network, &error.to_string());
         tracing::warn!(network = %network.name, ?reason, ?delay, "disconnected");
         tokio::select! {
