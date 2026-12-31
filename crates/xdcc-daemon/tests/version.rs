@@ -1,0 +1,16 @@
+use std::process::Command;
+
+#[test]
+fn prints_name_and_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_xdcc-daemon"))
+        .arg("--version")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        concat!("xdcc-daemon ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    assert!(output.stderr.is_empty());
+}

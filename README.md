@@ -9,6 +9,8 @@ Nothing is usable yet. The work is planned in the [issues](https://github.com/jd
 
 ## Contributing
 
+Install [rustup](https://rustup.rs), [cargo-nextest](https://nexte.st) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), then run the gate from [AGENTS.md](AGENTS.md#gate).
+
 - [AGENTS.md](AGENTS.md): how we work, definition of done, code rules
 - [CONTEXT.md](CONTEXT.md): vocabulary
 - [docs/adr](docs/adr): decisions
