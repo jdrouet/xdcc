@@ -173,12 +173,48 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     }
 }
 
+/// How a network folds the case of nicknames and channel names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaseMapping {
+    Ascii,
+    #[default]
+    Rfc1459,
+    StrictRfc1459,
+}
+
+impl CaseMapping {
+    /// The mapping announced in `CASEMAPPING`, or `None` if unknown.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            ("ascii", Self::Ascii),
+            ("rfc1459", Self::Rfc1459),
+            ("strict-rfc1459", Self::StrictRfc1459),
+        ]
+        .into_iter()
+        .find_map(|(known, mapping)| name.eq_ignore_ascii_case(known).then_some(mapping))
+    }
+
+    pub fn fold(self, name: &str) -> String {
+        name.chars().map(|c| self.fold_char(c)).collect()
+    }
+
+    fn fold_char(self, c: char) -> char {
+        // The upper case range starts at `A`, its lower case is 32 further.
+        let last = match self {
+            Self::Ascii => 'Z',
+            Self::StrictRfc1459 => ']',
+            Self::Rfc1459 => '^',
+        };
+        if ('A'..=last).contains(&c) {
+            char::from(c as u8 + 32)
+        } else {
+            c
+        }
+    }
+}
+
 /// Compares nicknames or channel names with the RFC 1459 case mapping.
 pub fn same_name(a: &str, b: &str) -> bool {
-    // `A` to `^` are the upper case of `a` to `~`.
-    let fold = |byte: u8| match byte {
-        b'A'..=b'^' => byte + 32,
-        _ => byte,
-    };
-    a.bytes().map(fold).eq(b.bytes().map(fold))
+    let fold = |c| CaseMapping::Rfc1459.fold_char(c);
+    a.chars().map(fold).eq(b.chars().map(fold))
 }

@@ -1,5 +1,5 @@
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use xdcc_daemon::irc::{InvalidLine, Line, LineReader, Message, same_name};
+use xdcc_daemon::irc::{CaseMapping, InvalidLine, Line, LineReader, Message, same_name};
 
 // Line, prefix, command, parameters.
 type Case = (
@@ -177,4 +177,35 @@ fn compares_names_like_irc() {
     assert!(!same_name("#made-up", "#made-up2"));
     assert!(!same_name("a_", "a\u{7f}"));
     assert!(!same_name("@", "`"));
+}
+
+#[test]
+fn folds_names_by_case_mapping() {
+    use CaseMapping::{Ascii, Rfc1459, StrictRfc1459};
+
+    // Name, then its fold with ascii, rfc1459 and strict-rfc1459.
+    let cases = [
+        ("#Made-UP", "#made-up", "#made-up", "#made-up"),
+        ("Bot[1]\\", "bot[1]\\", "bot{1}|", "bot{1}|"),
+        ("a^b", "a^b", "a~b", "a^b"),
+        ("@_`{|}~", "@_`{|}~", "@_`{|}~", "@_`{|}~"),
+        ("ÉLODIE", "Élodie", "Élodie", "Élodie"),
+    ];
+    for (name, ascii, rfc1459, strict) in cases {
+        assert_eq!(Ascii.fold(name), ascii, "{name}");
+        assert_eq!(Rfc1459.fold(name), rfc1459, "{name}");
+        assert_eq!(StrictRfc1459.fold(name), strict, "{name}");
+    }
+
+    let names = [
+        ("ascii", Some(Ascii)),
+        ("RFC1459", Some(Rfc1459)),
+        ("Strict-Rfc1459", Some(StrictRfc1459)),
+        ("rfc7613", None),
+        ("", None),
+    ];
+    for (name, mapping) in names {
+        assert_eq!(CaseMapping::from_name(name), mapping, "{name:?}");
+    }
+    assert_eq!(CaseMapping::default(), Rfc1459);
 }
