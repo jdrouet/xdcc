@@ -41,7 +41,7 @@ jobs:
         with:
           pattern: program-*
           merge-multiple: true
-      - run: sha256sum -- *.tar.gz > SHA256SUMS
+      - run: sha256sum -- *.tar.gz *.deb > SHA256SUMS
       # A draft left by an earlier run is replaced, a published release never is.
       - run: |
           if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>error); then
@@ -50,7 +50,7 @@ jobs:
           else
             grep -qx 'release not found' error || { cat error >&2; exit 1; }
           fi
-      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes -- *.tar.gz SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes -- *.tar.gz *.deb SHA256SUMS
   image:
     needs: draft
     runs-on: ubuntu-24.04
