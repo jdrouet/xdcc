@@ -41,23 +41,26 @@ fn network(test: &str, password: Option<&str>, channels: &[(&str, Option<&str>)]
     Config::load(&path).unwrap().networks.remove(0)
 }
 
-type Started = (
+pub(crate) type Started = (
     FakeServer<DuplexStream>,
     watch::Sender<bool>,
     JoinHandle<()>,
 );
 
 /// The server side of each connection the daemon makes.
-struct Connections(mpsc::UnboundedReceiver<DuplexStream>);
+pub(crate) struct Connections(mpsc::UnboundedReceiver<DuplexStream>);
 
 impl Connections {
-    async fn accept(&mut self) -> FakeServer<DuplexStream> {
+    pub(crate) async fn accept(&mut self) -> FakeServer<DuplexStream> {
         let connection = timeout(Duration::from_secs(2 * 60 * 60), self.0.recv()).await;
         FakeServer::new(connection.expect("no connection").unwrap())
     }
 }
 
-fn listen(network: Network, buffer: usize) -> (Connections, watch::Sender<bool>, JoinHandle<()>) {
+pub(crate) fn listen(
+    network: Network,
+    buffer: usize,
+) -> (Connections, watch::Sender<bool>, JoinHandle<()>) {
     let (connections, accepted) = mpsc::unbounded_channel();
     let connect = move || {
         let (client, server) = tokio::io::duplex(buffer);
@@ -70,7 +73,7 @@ fn listen(network: Network, buffer: usize) -> (Connections, watch::Sender<bool>,
     (Connections(accepted), stop, task)
 }
 
-async fn start(network: Network) -> Started {
+pub(crate) async fn start(network: Network) -> Started {
     start_with_buffer(network, 64 * 1024).await
 }
 
@@ -79,7 +82,7 @@ async fn start_with_buffer(network: Network, buffer: usize) -> Started {
     (connections.accept().await, stop, task)
 }
 
-async fn register(server: &mut FakeServer<DuplexStream>) {
+pub(crate) async fn register(server: &mut FakeServer<DuplexStream>) {
     server.expect("NICK finder").await;
     server.expect("USER finder 0 * finder").await;
 }
@@ -225,7 +228,7 @@ async fn stops_while_connecting() {
 
 /// Keeps every field of every event.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<String>>);
+pub(crate) struct Log(pub(crate) Arc<Mutex<String>>);
 
 impl Visit for Log {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -281,7 +284,10 @@ async fn join(server: &mut FakeServer<DuplexStream>) {
 }
 
 /// Accepts the next connection and checks how long the daemon waited for it.
-async fn accept_after(connections: &mut Connections, seconds: u64) -> FakeServer<DuplexStream> {
+pub(crate) async fn accept_after(
+    connections: &mut Connections,
+    seconds: u64,
+) -> FakeServer<DuplexStream> {
     let since = Instant::now();
     let server = connections.accept().await;
     assert_eq!(since.elapsed(), Duration::from_secs(seconds));
@@ -462,7 +468,7 @@ async fn a_flooding_server_does_not_starve_joins_or_stop() {
     server.expect_while_flooding("QUIT").await;
 }
 
-async fn refuse_nickname(server: &mut FakeServer<DuplexStream>, numeric: &str) {
+pub(crate) async fn refuse_nickname(server: &mut FakeServer<DuplexStream>, numeric: &str) {
     server
         .send(format!(
             ":irc.example {numeric} * finder :Nickname is already in use"

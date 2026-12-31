@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::Deserialize;
 use tokio_rustls::rustls::RootCertStore;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -42,6 +43,14 @@ pub struct Secret(String);
 pub struct Account {
     pub name: String,
     pub password: Secret,
+}
+
+impl Account {
+    /// What SASL PLAIN sends to log in.
+    pub fn sasl_plain(&self) -> Secret {
+        let message = format!("\0{}\0{}", self.name, self.password.expose());
+        Secret(BASE64_STANDARD.encode(message))
+    }
 }
 
 impl Secret {
