@@ -9,7 +9,8 @@ set -eu
 out=/out/xdcc-daemon
 doc=$(rustc --print sysroot)/share/doc/rust
 lib=$(rustc --print target-libdir)
-install -D -t $out target/release/xdcc-daemon LICENSE
+install -D -t $out target/release/xdcc-daemon
+cp LICENSE packaging/xdcc-daemon.service $out/
 
 cargo tree --locked -p xdcc-daemon -e normal,build --prefix none -f '{p}' >/tmp/tree
 awk '$1 != "xdcc-daemon" { print $1 "-" substr($2, 2) }' /tmp/tree | sort -u >/tmp/crates
@@ -51,7 +52,13 @@ while read -r _ file; do
         *) echo "unexpected in the link: $file" >&2; exit 1 ;;
     esac
 done </tmp/loads
+
+tar -C /out -czf "/out/xdcc-daemon-$(uname -m).tar.gz" xdcc-daemon
 EOF
+
+# `--target archive --output <dir>` writes the tarball there.
+FROM scratch AS archive
+COPY --from=build /out/xdcc-daemon-*.tar.gz /
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 LABEL org.opencontainers.image.source=https://github.com/jdrouet/xdcc
