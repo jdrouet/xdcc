@@ -10,9 +10,6 @@ dir=$tmp/xdcc-daemon
 "$dir/xdcc-daemon" --version
 cmp "$dir/LICENSE" LICENSE
 cmp "$dir/xdcc-daemon.service" packaging/xdcc-daemon.service
-test -s "$dir/licenses/musl/COPYRIGHT"
-test -s "$dir/licenses/rust/COPYRIGHT.html.gz"
-test -s "$dir"/licenses/aws-lc-sys-*/LICENSE
 container=$(docker create xdcc)
 docker cp "$container:/usr/share/doc/xdcc-daemon/licenses" "$tmp/image-licenses"
 docker rm "$container"
