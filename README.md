@@ -7,7 +7,7 @@ Tools to find files offered by bots on IRC and download them:
 - a daemon that stays connected to several IRC networks and channels, and indexes the announced packs in SQLite,
 - a web UI to search the index and download packs through the browser. The server keeps no copy of the files.
 
-So far the daemon connects to the configured networks, logs in to your accounts, joins the channels, stays there and indexes the announced packs. It has no search and no web UI yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
+So far the daemon connects to the configured networks, logs in to your accounts, joins the channels, stays there, indexes the announced packs and serves a [web page](#web-ui) to search them. It cannot download packs yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
 
 ## Configuration
 
@@ -29,7 +29,7 @@ name = "#made-up-private"
 key_file = "made-up-private.key"
 ```
 
-Each `[networks.NAME]` needs at least one channel. Unknown keys are refused.
+Each `[networks.NAME]` needs at least one channel. Unknown keys are refused. The optional `[web]` table turns on the [web UI](#web-ui).
 
 `database` is the file of the [index](#index). It is optional and defaults to `xdcc.db`. A relative path is relative to the working directory, not to the configuration file. The key must come before the first `[networks...]` table. The daemon creates the file, but its directory must exist.
 
@@ -114,10 +114,13 @@ The daemon indexes the packs that bots announce in the configured channels. It i
 
 That is `#` and the pack number, a count followed by `x`, the size in brackets with the unit `K`, `M`, `G` or `T`, then the file name. Colour and style codes are removed first. Lines in any other format are ignored.
 
-The index is the SQLite table `packs`, with one row per network, bot and pack number. A new announcement for the same three updates the row.
+The index is the SQLite table `packs`, with one row per network, bot and pack number. A new announcement for the same three updates the row. The table `pack_words` holds the words of the file names for the search.
+
+The first start after an update from 0.2.0 indexes the words of the packs already there. You cannot go back afterwards: 0.2.0 refuses the upgraded database.
 
 | Column | Meaning |
 | --- | --- |
+| `id` | Internal key, which links the row to its words. It is not the pack number |
 | `network` | Network name from the configuration |
 | `bot_key` | Nickname of the bot, lower-cased by the rules of the network |
 | `number` | Pack number |
@@ -126,7 +129,7 @@ The index is the SQLite table `packs`, with one row per network, bot and pack nu
 | `approximate_size` | Size in bytes. It is approximate: bots round the size they announce |
 | `last_seen` | Time of the last announcement, in seconds since 1970 (UTC) |
 
-To list the packs seen last, run this from the working directory of the daemon, as the same user. Only read from the database. The `sqlite3` tool must be version 3.37 or later.
+To list the packs seen last, run this from the working directory of the daemon, as the same user. Only read from the database: adding a pack or changing a file name with `sqlite3` fails, because the search words are computed by the daemon. The `sqlite3` tool must be version 3.37 or later.
 
 ```sh
 sqlite3 xdcc.db "SELECT network, bot, number, file_name, approximate_size, datetime(last_seen, 'unixepoch') FROM packs ORDER BY last_seen DESC LIMIT 20"
@@ -138,6 +141,73 @@ Nothing is removed from the index yet. Some changes leave old rows behind:
 
 - Renaming a network in the configuration creates new rows under the new name. The old rows stay.
 - Bot nicknames are compared with the `CASEMAPPING` of the network: `rfc1459` until the network announces one, and `ascii` if it announces an unknown one. If a network changes it, the old rows of the affected nicknames stay.
+
+## Web UI
+
+The daemon can serve a page to search the index from a browser. It is off unless the configuration has a `[web]` table:
+
+```toml
+[web]
+token_env = "XDCC_WEB_TOKEN"
+```
+
+| Web key | Default | Meaning |
+| --- | --- | --- |
+| `listen` | `127.0.0.1:8080` | IP address and port. A host name is refused |
+| `token_env` or `token_file` | required | Token that the page asks for: 16 to 256 ASCII letters, digits and punctuation, without spaces |
+
+Create a token with:
+
+```sh
+openssl rand -hex 32
+```
+
+The variable or the file follows the same rules as the other [secrets](#configuration). Restart the daemon after you change the configuration or the token.
+
+Without `[web]`, the daemon logs `web UI off` and works as before, so a 0.2.0 configuration keeps working. With `[web]`, the daemon does not start if it cannot take the port: it prints `cannot listen on` with the reason.
+
+The daemon speaks plain HTTP. On the same machine, open `http://127.0.0.1:8080` and enter the token. The browser keeps it until you close the tab or choose "Forget token".
+
+### Searching
+
+Type words of the file name:
+
+- A file must have all of them, in any order. Case and accents are ignored.
+- The beginning of a word is enough: `s01` finds `S01E02`, `e02` does not.
+- Every character that is not a letter or a digit separates words, so `made-up` is two words.
+- Text written without spaces, such as Chinese or Japanese, counts as one word: only its beginning matches.
+
+A search has at most 200 characters and 20 words. Results are ordered by file name and come 50 at a time.
+
+### From another machine
+
+Never open the port itself to other machines: the token would travel unencrypted. Use a reverse proxy with HTTPS, or an SSH tunnel.
+
+**Reverse proxy.** This example uses [Caddy](https://caddyserver.com) on the machine of the daemon. It works with the package, the archive and [Docker](#docker). You need a DNS name that points to the machine, with ports 80 and 443 open, so that Caddy can get a certificate.
+
+```sh
+sudo apt install caddy
+```
+
+Replace the content of `/etc/caddy/Caddyfile` with your name:
+
+```text
+xdcc.example.net {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+```sh
+sudo systemctl reload caddy
+```
+
+Then open `https://xdcc.example.net`. Caddy keeps no access log unless you add one. An access log contains the searched words, which are part of the address. It does not contain the token, which is sent in a header whose value Caddy redacts by default.
+
+**SSH tunnel.** Without a DNS name, run this on your computer and keep it open, then open `http://127.0.0.1:8080` there:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 you@your-server
+```
 
 ## Running
 
@@ -256,6 +326,15 @@ sudo install -m 644 xdcc-daemon/xdcc-daemon.service /etc/systemd/system/
 
 The `*_env` keys read variables from `/etc/xdcc/xdcc.env`. Edit it with `sudoedit`, one `NAME='value'` per line. The single quotes keep spaces, `"`, `$` and `\` as they are. The file may stay empty. systemd reads it, so only root needs access.
 
+For the [web UI](#web-ui), either add `XDCC_WEB_TOKEN='your token'` to `/etc/xdcc/xdcc.env` and set `token_env = "XDCC_WEB_TOKEN"`, or create a file and set `token_file = "/etc/xdcc/web.token"`:
+
+```sh
+openssl rand -hex 32 | sudo install -g xdcc -m 640 /dev/stdin /etc/xdcc/web.token
+sudo cat /etc/xdcc/web.token  # to enter it in the page
+```
+
+This is the same with the [package](#debian-and-ubuntu). After a change on a running service, run `sudo systemctl restart xdcc-daemon`.
+
 A `*_file` or `ca_file` key needs an absolute path to a file that the group `xdcc` can read:
 
 ```sh
@@ -314,6 +393,8 @@ services:
     image: ghcr.io/jdrouet/xdcc:latest
     restart: unless-stopped
     env_file: xdcc.env
+    ports:
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./xdcc.toml:/etc/xdcc.toml:ro
       - index:/data
@@ -330,7 +411,27 @@ docker compose logs -f
 docker compose pull && docker compose up -d  # update
 ```
 
-No port is needed. Stopping the container sends `SIGTERM`, and the daemon sends `QUIT` within Docker's default 10 seconds.
+**Web UI.** The port of `compose.yaml` serves the [web UI](#web-ui). Without a `[web]` table nothing listens there, and you can remove `ports`. To turn the page on, the daemon must listen on every address of the container:
+
+```toml
+[web]
+listen = "0.0.0.0:8080"
+token_env = "XDCC_WEB_TOKEN"
+```
+
+Put `XDCC_WEB_TOKEN='your token'` in `xdcc.env` and run `chmod 600 xdcc.env`. To use a file instead, set `token_file = "/etc/xdcc.token"`, add `- ./web.token:/etc/xdcc.token:ro` to `volumes`, and give the file to the user of the image:
+
+```sh
+openssl rand -hex 32 > web.token
+sudo chown 65532:65532 web.token
+sudo chmod 400 web.token
+```
+
+Then open `http://127.0.0.1:8080` on the server, or see [From another machine](#from-another-machine).
+
+Keep `127.0.0.1:` in `ports`. With `"8080:8080"`, Docker publishes the page without encryption on every address of the server, and can bypass the host firewall.
+
+Stopping the container sends `SIGTERM`, and the daemon sends `QUIT` within Docker's default 10 seconds.
 
 **Secrets.** The `*_env` keys read variables from `xdcc.env`, one `NAME='value'` per line. The single quotes stop Compose from expanding `$`. `xdcc.env` can have mode 600.
 

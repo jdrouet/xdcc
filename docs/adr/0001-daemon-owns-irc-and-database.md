@@ -10,3 +10,5 @@ Indexing and downloading both need to be present on the same networks, with the 
 ## Consequences
 
 The daemon runs on a public server, so the API requires a token from its first version and listens on loopback by default. Remote use goes through something that encrypts the traffic, such as a reverse proxy or an SSH tunnel.
+
+There is one token. The browser sends it in a header and keeps it for one tab: there is no cookie, login or session. The page is off unless the configuration has a `[web]` table, so a daemon never starts to listen after an update alone.

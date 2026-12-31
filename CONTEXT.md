@@ -92,6 +92,10 @@ _Avoid_: Server, listener
 The `.deb` file that installs the daemon on Debian or Ubuntu.
 _Avoid_: Pack (a pack is a file a bot offers)
 
+**Token**:
+The secret a user enters to use the web UI. The daemon reads it from its configuration.
+_Avoid_: Password, API key
+
 **Web UI**:
-The page served by the daemon to search packs and download them.
+The page served by the daemon to search packs and, later, to download them.
 _Avoid_: Frontend, client, app
