@@ -5,7 +5,7 @@ XDCC tooling in Rust. A daemon connects to several IRC networks, indexes the pac
 Read before working:
 
 - `CONTEXT.md`: the project vocabulary. Use these terms in code, stories and commits.
-- `docs/adr/`: decisions already made. Don't reopen one without a new ADR.
+- `docs/adr/`: the decisions that hold today. When one changes, update its record instead of adding one that supersedes it. Git keeps the history.
 - The GitHub issue you are working on, with its comments.
 
 ## How we work
