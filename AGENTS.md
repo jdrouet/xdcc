@@ -82,7 +82,7 @@ cargo deny check
 
 Nextest doesn't run doctests. Once a library crate has some, also run `cargo test --doc --workspace`.
 
-Until the workspace story is merged there is no `Cargo.toml`, so the gate can't run. That story sets up the workspace, `deny.toml` and CI.
+The gate needs `cargo-nextest`, and `cargo-deny` 0.22.3 or later: older versions may fail to read the advisory database. `rust-toolchain.toml` pins the Rust version.
 
 ## Rust
 
