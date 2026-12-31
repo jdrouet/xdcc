@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod fake_server;
 mod irc;
+mod login;
 mod network;
 mod tls;
 

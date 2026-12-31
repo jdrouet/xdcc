@@ -1,5 +1,6 @@
 pub mod config;
 pub mod irc;
+mod login;
 pub mod network;
 
 use std::io;

@@ -8,8 +8,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-use crate::config::{Channel, Network, Secret};
+use crate::config::{Account, Channel, Network, Secret};
 use crate::irc::{Line, LineReader, Message, same_name};
+use crate::login::{self, Login};
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 const REGISTRATION_LIMIT: Duration = Duration::from_secs(60);
@@ -138,6 +139,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         let mut deadline = Instant::now() + REGISTRATION_LIMIT;
         let mut pinged = false;
         let mut fallbacks = 0;
+        // Pending while there is one.
+        let mut login = self.network.account.as_ref().map(Login::new);
         let mut channels = Channels::new(&self.network.channels);
         loop {
             let wake = channels.wake();
@@ -151,7 +154,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                 }
                 () = sleep_until(deadline) => {
                     if registered.is_none() {
-                        return Err(timed_out("registration timed out"));
+                        return Err(timed_out(match login {
+                            Some(_) => "SASL login timed out",
+                            None => "registration timed out",
+                        }));
                     }
                     if pinged {
                         return Err(timed_out("the server went silent"));
@@ -174,6 +180,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     let Some(message) = Message::parse(&line) else {
                         continue;
                     };
+                    if let Some(pending) = &mut login {
+                        for line in pending.handle(&message)? {
+                            self.write(&line).await?;
+                        }
+                        if pending.done() {
+                            tracing::info!(network = %self.network.name, "logged in");
+                            login = None;
+                        }
+                    }
                     match message.command.as_str() {
                         "PING" => self.pong(&message).await?,
                         "001" if registered.is_none() => {
@@ -265,10 +280,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
 
     async fn register(&mut self) -> io::Result<()> {
         let network = self.network;
+        let secret = network.password.is_some() || network.account.is_some();
+        if secret && network.tls.is_none() {
+            tracing::warn!(network = %network.name, "sending the password without TLS");
+        }
+        if network.account.is_some() {
+            // Holds the welcome back until `CAP END`.
+            self.send("CAP", &["LS", "302"]).await?;
+        }
         if let Some(password) = &network.password {
-            if network.tls.is_none() {
-                tracing::warn!(network = %network.name, "sending the password without TLS");
-            }
             self.send("PASS", &[password.expose()]).await?;
         }
         let nickname = network.nickname.as_str();
@@ -425,12 +445,19 @@ fn timed_out(what: &str) -> io::Error {
 // A server may echo a secret back.
 fn redact(network: &Network, text: &str) -> String {
     let keys = network.channels.iter().filter_map(|c| c.key.as_ref());
+    let account = network.account.as_ref();
+    let payload = account.map(Account::sasl_plain);
     let mut secrets: Vec<_> = network
         .password
         .iter()
         .chain(keys)
+        .chain(account.map(|account| &account.password))
+        .chain(&payload)
         .map(Secret::expose)
         .collect();
+    if let Some(payload) = &payload {
+        secrets.extend(login::chunks(payload.expose()));
+    }
     // Longest first, so that a secret containing another is replaced whole.
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     secrets.iter().fold(text.to_owned(), |text, secret| {

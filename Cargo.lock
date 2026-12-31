@@ -880,6 +880,7 @@ dependencies = [
 name = "xdcc-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "rcgen",
  "serde",
  "tokio",
