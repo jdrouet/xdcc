@@ -1,5 +1,7 @@
 # xdcc
 
+> **Proof of concept.** Provided as is, without warranty: the author takes no responsibility for how it is used. You are responsible for what you download and for following the law and the rules of the networks you use. Only download files you have the right to get. See the [license](LICENSE).
+
 Tools to find files offered by bots on IRC and download them:
 
 - a daemon that stays connected to several IRC networks and channels, and indexes the announced packs in SQLite,
@@ -70,5 +72,3 @@ Install [rustup](https://rustup.rs), [cargo-nextest](https://nexte.st) and [carg
 - [AGENTS.md](AGENTS.md): how we work, definition of done, code rules
 - [CONTEXT.md](CONTEXT.md): vocabulary
 - [docs/adr](docs/adr): decisions
-
-Only download files you have the right to get.
