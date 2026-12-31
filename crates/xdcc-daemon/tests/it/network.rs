@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::DuplexStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 use tracing::field::{Field, Visit};
 use tracing::span;
 use xdcc_daemon::config::{Config, Network};
@@ -50,17 +50,36 @@ type Started = (
     JoinHandle<()>,
 );
 
-fn start(network: Network) -> Started {
-    start_with_buffer(network, 64 * 1024)
+/// The server side of each connection the daemon makes.
+struct Connections(mpsc::UnboundedReceiver<DuplexStream>);
+
+impl Connections {
+    async fn accept(&mut self) -> FakeServer<DuplexStream> {
+        let connection = timeout(Duration::from_secs(2 * 60 * 60), self.0.recv()).await;
+        FakeServer::new(connection.expect("no connection").unwrap())
+    }
 }
 
-fn start_with_buffer(network: Network, buffer: usize) -> Started {
-    let (client, server) = tokio::io::duplex(buffer);
-    let client = Mutex::new(Some(client));
-    let connect = move || std::future::ready(Ok(client.lock().unwrap().take().unwrap()));
+fn listen(network: Network, buffer: usize) -> (Connections, watch::Sender<bool>, JoinHandle<()>) {
+    let (connections, accepted) = mpsc::unbounded_channel();
+    let connect = move || {
+        let (client, server) = tokio::io::duplex(buffer);
+        // A test that no longer accepts leaves the client with a closed connection.
+        let _ = connections.send(server);
+        std::future::ready(Ok(client))
+    };
     let (stop, stopped) = watch::channel(false);
     let task = tokio::spawn(stay_connected(network, connect, stopped));
-    (FakeServer::new(server), stop, task)
+    (Connections(accepted), stop, task)
+}
+
+async fn start(network: Network) -> Started {
+    start_with_buffer(network, 64 * 1024).await
+}
+
+async fn start_with_buffer(network: Network, buffer: usize) -> Started {
+    let (mut connections, stop, task) = listen(network, buffer);
+    (connections.accept().await, stop, task)
 }
 
 async fn register(server: &mut FakeServer<DuplexStream>) {
@@ -71,7 +90,7 @@ async fn register(server: &mut FakeServer<DuplexStream>) {
 #[tokio::test(start_paused = true)]
 async fn joins_every_channel() {
     let network = network("joins", None, &[("#one", None), ("#two", None)]);
-    let (mut server, _stop, _task) = start(network);
+    let (mut server, _stop, _task) = start(network).await;
 
     register(&mut server).await;
     server.welcome("finder").await;
@@ -83,7 +102,7 @@ async fn joins_every_channel() {
 #[tokio::test(start_paused = true)]
 async fn sends_the_password_and_the_channel_key() {
     let network = network("secrets", Some("pass word"), &[("#one", Some("sesame"))]);
-    let (mut server, _stop, _task) = start(network);
+    let (mut server, _stop, _task) = start(network).await;
 
     server.expect("PASS :pass word").await;
     register(&mut server).await;
@@ -94,7 +113,7 @@ async fn sends_the_password_and_the_channel_key() {
 
 #[tokio::test(start_paused = true)]
 async fn answers_ping_before_and_after_the_welcome() {
-    let (mut server, _stop, _task) = start(network("ping", None, &[("#one", None)]));
+    let (mut server, _stop, _task) = start(network("ping", None, &[("#one", None)])).await;
     register(&mut server).await;
 
     server.send("PING :before").await;
@@ -109,7 +128,7 @@ async fn answers_ping_before_and_after_the_welcome() {
 async fn spaces_out_many_joins() {
     let names = ["#1", "#2", "#3", "#4", "#5", "#6", "#7"];
     let network = network("paced", None, &names.map(|name| (name, None)));
-    let (mut server, _stop, _task) = start(network);
+    let (mut server, _stop, _task) = start(network).await;
     register(&mut server).await;
     let welcomed = Instant::now();
     server.welcome("finder").await;
@@ -131,7 +150,7 @@ async fn spaces_out_many_joins() {
 
 #[tokio::test(start_paused = true)]
 async fn survives_hostile_lines() {
-    let (mut server, _stop, _task) = start(network("hostile", None, &[("#one", None)]));
+    let (mut server, _stop, _task) = start(network("hostile", None, &[("#one", None)])).await;
     register(&mut server).await;
 
     server.send("").await;
@@ -150,7 +169,7 @@ async fn survives_hostile_lines() {
 
 #[tokio::test(start_paused = true)]
 async fn quits_when_stopped() {
-    let (mut server, stop, task) = start(network("quit", None, &[("#one", None)]));
+    let (mut server, stop, task) = start(network("quit", None, &[("#one", None)])).await;
     register(&mut server).await;
     server.welcome("finder").await;
     server.expect("JOIN #one").await;
@@ -166,7 +185,7 @@ async fn quits_when_stopped() {
 
 #[tokio::test(start_paused = true)]
 async fn stops_even_if_the_server_never_closes() {
-    let (mut server, stop, task) = start(network("no-close", None, &[("#one", None)]));
+    let (mut server, stop, task) = start(network("no-close", None, &[("#one", None)])).await;
     register(&mut server).await;
     let stopped = Instant::now();
 
@@ -181,7 +200,7 @@ async fn stops_even_if_the_server_never_closes() {
 #[tokio::test(start_paused = true)]
 async fn finishes_the_line_being_written_before_quitting() {
     let network = network("partial", None, &[("#one", None)]);
-    let (mut server, stop, task) = start_with_buffer(network, 8);
+    let (mut server, stop, task) = start_with_buffer(network, 8).await;
     // Lets the client fill the buffer and block halfway through NICK.
     tokio::task::yield_now().await;
 
@@ -239,12 +258,13 @@ async fn ends_on_a_server_error_without_logging_secrets() {
     let _guard = tracing::subscriber::set_default(log.clone());
     // The key contains the password: neither may show, even in part.
     let network = network("error", Some("sesame"), &[("#one", Some("open-sesame"))]);
-    let (mut server, _stop, task) = start(network);
+    let (mut server, stop, task) = start(network).await;
     server.expect("PASS sesame").await;
     register(&mut server).await;
 
     server.send("ERROR :bad open-sesame or sesame\x1b").await;
     server.expect_close().await;
+    stop.send(true).unwrap();
     task.await.unwrap();
 
     let log = log.0.lock().unwrap();
@@ -253,4 +273,193 @@ async fn ends_on_a_server_error_without_logging_secrets() {
         "{log}"
     );
     assert!(!log.contains("sesame"), "{log}");
+}
+
+/// Registers on a connection and joins its only channel.
+async fn join(server: &mut FakeServer<DuplexStream>) {
+    register(server).await;
+    server.welcome("finder").await;
+    server.expect("JOIN #one").await;
+}
+
+/// Accepts the next connection and checks how long the daemon waited for it.
+async fn accept_after(connections: &mut Connections, seconds: u64) -> FakeServer<DuplexStream> {
+    let since = Instant::now();
+    let server = connections.accept().await;
+    assert_eq!(since.elapsed(), Duration::from_secs(seconds));
+    server
+}
+
+fn one_channel(test: &str) -> Network {
+    network(test, None, &[("#one", None)])
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnects_and_rejoins() {
+    let (mut connections, _stop, _task) = listen(one_channel("rejoin"), 1024);
+    let mut server = connections.accept().await;
+    join(&mut server).await;
+
+    drop(server);
+    let mut server = accept_after(&mut connections, 10).await;
+
+    join(&mut server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn waits_longer_after_each_failure() {
+    let (mut connections, _stop, _task) = listen(one_channel("longer"), 1024);
+    drop(connections.accept().await);
+
+    for seconds in [10, 20, 40, 80, 160, 320, 600, 600] {
+        drop(accept_after(&mut connections, seconds).await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn starts_over_after_a_stable_connection() {
+    let (mut connections, _stop, _task) = listen(one_channel("stable"), 1024);
+    drop(connections.accept().await);
+    drop(accept_after(&mut connections, 10).await);
+    let mut server = accept_after(&mut connections, 20).await;
+    join(&mut server).await;
+    let welcomed = Instant::now();
+
+    for _ in 0..10 {
+        server.expect("PING alive").await;
+        server.send(":irc.example PONG irc.example alive").await;
+    }
+    assert_eq!(welcomed.elapsed(), Duration::from_secs(600));
+    drop(server);
+
+    accept_after(&mut connections, 10).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn keeps_waiting_longer_when_dropped_after_the_welcome() {
+    let (mut connections, _stop, _task) = listen(one_channel("welcomed"), 1024);
+    let mut server = connections.accept().await;
+
+    for seconds in [10, 20, 40] {
+        join(&mut server).await;
+        drop(server);
+        server = accept_after(&mut connections, seconds).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pings_a_silent_server_then_reconnects() {
+    let (mut connections, _stop, _task) = listen(one_channel("silent"), 1024);
+    let mut server = connections.accept().await;
+    join(&mut server).await;
+    let mut heard = Instant::now();
+
+    // Any line shows that the server is alive.
+    server.expect("PING alive").await;
+    assert_eq!(heard.elapsed(), Duration::from_secs(60));
+    server.send(":irc.example NOTICE finder :busy").await;
+    heard = Instant::now();
+    server.expect("PING alive").await;
+    assert_eq!(heard.elapsed(), Duration::from_secs(60));
+    server.expect_close().await;
+    assert_eq!(heard.elapsed(), Duration::from_secs(90));
+
+    accept_after(&mut connections, 10).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_on_a_connection_that_never_answers() {
+    // Connected, but never welcomed.
+    let (mut connections, _stop, _task) = listen(one_channel("mute"), 1024);
+    let mut server = connections.accept().await;
+    register(&mut server).await;
+    let connected = Instant::now();
+    server.expect_close().await;
+    assert_eq!(connected.elapsed(), Duration::from_secs(60));
+    accept_after(&mut connections, 10).await;
+
+    // Never connected.
+    let (attempts, mut attempted) = mpsc::unbounded_channel();
+    let connect = move || {
+        attempts.send(Instant::now()).unwrap();
+        std::future::pending::<io::Result<DuplexStream>>()
+    };
+    let (_stop, stopped) = watch::channel(false);
+    let _task = tokio::spawn(stay_connected(one_channel("pending"), connect, stopped));
+    let first = attempted.recv().await.unwrap();
+    let second = attempted.recv().await.unwrap();
+    assert_eq!(second - first, Duration::from_secs(30 + 10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_when_the_server_stops_reading() {
+    let (mut connections, _stop, _task) = listen(one_channel("deaf"), 8);
+    let _server = connections.accept().await;
+
+    // 10s for the write, then 10s before the next attempt.
+    accept_after(&mut connections, 20).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stops_while_waiting_to_reconnect() {
+    let (server, stop, task) = start(one_channel("waiting")).await;
+    drop(server);
+    tokio::task::yield_now().await;
+    let stopped = Instant::now();
+
+    stop.send(true).unwrap();
+    task.await.unwrap();
+
+    assert_eq!(stopped.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_why_the_server_closed() {
+    let log = Log::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let (mut server, _stop, _task) = start(one_channel("why")).await;
+    register(&mut server).await;
+
+    server.send("ERROR :Closing link").await;
+    server.expect_close().await;
+
+    let log = log.0.lock().unwrap();
+    assert!(log.contains("network=alpha"), "{log}");
+    assert!(log.contains(r#"reason="ERROR: Closing link""#), "{log}");
+    assert!(log.contains("delay=10s"), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sends_no_join_once_stopped() {
+    let (mut server, stop, _task) = start(one_channel("no-join")).await;
+    register(&mut server).await;
+
+    server.welcome("finder").await;
+    stop.send(true).unwrap();
+
+    server.expect("QUIT").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flooding_server_does_not_starve_joins_or_stop() {
+    let names = ["#1", "#2", "#3", "#4", "#5"];
+    let network = network("flood", None, &names.map(|name| (name, None)));
+    let (mut server, stop, _task) = start_with_buffer(network, 64).await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    for name in &names[..4] {
+        server.expect(&format!("JOIN {name}")).await;
+    }
+
+    // The long PONG blocks the client, so the next PING and JOIN are due together.
+    let token = "x".repeat(60);
+    server.send(format!("PING {token}")).await;
+    server.send("PING next").await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    server.expect(&format!("PONG {token}")).await;
+    server.expect("JOIN #5").await;
+    server.expect("PONG next").await;
+
+    stop.send(true).unwrap();
+    server.expect_while_flooding("QUIT").await;
 }

@@ -57,6 +57,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakeServer<S> {
         assert_eq!(self.next().await, None);
     }
 
+    /// Expects a line while flooding the client, moving the paused clock along.
+    pub async fn expect_while_flooding(&mut self, expected: &str) {
+        let writer = &mut self.writer;
+        let flood = async {
+            while writer.write_all(b"NOTICE finder :spam\r\n").await.is_ok() {
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let answered = async {
+            tokio::select! {
+                () = flood => unreachable!("the flood never ends"),
+                line = self.lines.next() => line.unwrap(),
+            }
+        };
+        let line = timeout(self.limit, answered)
+            .await
+            .expect("nothing from the client");
+        assert_eq!(line.as_deref(), Some(expected.as_bytes()));
+    }
+
     pub async fn send(&mut self, line: impl AsRef<[u8]>) {
         self.writer.write_all(line.as_ref()).await.unwrap();
         self.writer.write_all(b"\r\n").await.unwrap();

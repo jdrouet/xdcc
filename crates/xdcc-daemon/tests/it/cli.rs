@@ -204,3 +204,18 @@ async fn quits_on_sigterm() {
 async fn quits_on_ctrl_c() {
     assert_quits_on("-INT", "ctrl-c").await;
 }
+
+#[tokio::test]
+async fn keeps_a_network_when_another_is_down() {
+    let (alpha, alpha_config) = network("alpha", "", "").await;
+    // Nothing listens on the port of a dropped listener.
+    let (beta, beta_config) = network("beta", "", "").await;
+    drop(beta);
+    let config = config_file("one-down", &(alpha_config + &beta_config));
+    let _daemon = spawn(config, &[]);
+
+    let mut server = join(&alpha, "alpha").await;
+
+    server.send("PING :still there").await;
+    server.expect("PONG :still there").await;
+}
