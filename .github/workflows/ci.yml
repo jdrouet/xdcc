@@ -21,6 +21,12 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo nextest run --workspace --all-features
+      - run: cargo build -p xdcc-daemon
+      - working-directory: crates/xdcc-daemon/tests/browser
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright-core install --with-deps --only-shell chromium
+          node --test
       - run: cargo deny check
   image:
     strategy:

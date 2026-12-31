@@ -83,6 +83,16 @@ cargo deny check
 
 Nextest doesn't run doctests. Once a library crate has some, also run `cargo test --doc --workspace`.
 
+When the web page changes (`crates/xdcc-daemon/web/`), also test it in a browser. This needs Node:
+
+```sh
+cargo build -p xdcc-daemon
+cd crates/xdcc-daemon/tests/browser
+npm ci --ignore-scripts
+npx --no-install playwright-core install --only-shell chromium
+node --test
+```
+
 The gate needs `cargo-nextest`, and `cargo-deny` 0.22.3 or later: older versions may fail to read the advisory database. `rust-toolchain.toml` pins the Rust version.
 
 ## Rust

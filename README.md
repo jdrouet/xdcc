@@ -369,7 +369,7 @@ docker rm "$id"
 
 ## Contributing
 
-Install [rustup](https://rustup.rs), [cargo-nextest](https://nexte.st) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), then run the gate from [AGENTS.md](AGENTS.md#gate).
+Install [rustup](https://rustup.rs), [cargo-nextest](https://nexte.st) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), then run the gate from [AGENTS.md](AGENTS.md#gate). Changes to the web page also need Node and the browser tests described there.
 
 - [AGENTS.md](AGENTS.md): how we work, definition of done, code rules
 - [CONTEXT.md](CONTEXT.md): vocabulary

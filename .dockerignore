@@ -4,3 +4,4 @@
 !crates
 !LICENSE
 !packaging
+**/node_modules
