@@ -1,0 +1,10 @@
+/target
+.claude/state.md
+.claude/worktrees/
+.codex/
+
+# Local data
+*.db
+*.db-shm
+*.db-wal
+/config.toml
