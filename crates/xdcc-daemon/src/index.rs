@@ -32,11 +32,7 @@ pub struct Index {
 impl Index {
     /// Opens or creates the database and migrates it.
     pub fn open(path: &Path) -> Result<Self, IndexError> {
-        // SQLite reads "" and ":memory:" as temporary databases.
-        let path = std::path::absolute(path).map_err(|source| IndexError::Path {
-            path: path.to_owned(),
-            source,
-        })?;
+        let path = absolute(path)?;
         let failed = |source| IndexError::Database {
             path: path.clone(),
             source,
@@ -109,6 +105,14 @@ impl Index {
         )?;
         Ok(())
     }
+}
+
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf, IndexError> {
+    // SQLite reads "" and ":memory:" as temporary databases.
+    std::path::absolute(path).map_err(|source| IndexError::Path {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// The words of a file name, as they are indexed and searched.

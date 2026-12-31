@@ -6,6 +6,7 @@ mod index;
 mod irc;
 mod login;
 mod network;
+mod search;
 mod tls;
 
 /// A directory of its own for each test.
