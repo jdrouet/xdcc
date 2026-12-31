@@ -59,14 +59,7 @@ where
         lines: LineReader::new(reader),
         writer,
     };
-    tokio::select! {
-        biased;
-        () = stopped(stop) => {}
-        result = session.run() => return result,
-    }
-    // The server may be gone already: nothing to report.
-    let _ = timeout(QUIT_LIMIT, session.quit()).await;
-    Ok(())
+    session.run(stop).await
 }
 
 // Not inlined: the guard `wait_for` returns would make the session future not `Send`.
@@ -81,7 +74,8 @@ struct Session<'a, S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
-    async fn run(&mut self) -> io::Result<()> {
+    // A write is never cancelled, so `QUIT` cannot follow half a line.
+    async fn run(&mut self, stop: &mut watch::Receiver<bool>) -> io::Result<()> {
         self.register().await?;
         let deadline = Instant::now() + REGISTRATION_LIMIT;
         let mut registered = false;
@@ -89,6 +83,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         let mut next_join = Instant::now();
         loop {
             tokio::select! {
+                () = stopped(stop) => {
+                    // The server may be gone already: nothing to report.
+                    let _ = timeout(QUIT_LIMIT, self.quit()).await;
+                    return Ok(());
+                }
                 line = self.lines.next() => {
                     let line = line?.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed")

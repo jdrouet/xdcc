@@ -44,14 +44,18 @@ fn network(test: &str, password: Option<&str>, channels: &[(&str, Option<&str>)]
     Config::load(&path).unwrap().networks.remove(0)
 }
 
-fn start(
-    network: Network,
-) -> (
+type Started = (
     FakeServer<DuplexStream>,
     watch::Sender<bool>,
     JoinHandle<()>,
-) {
-    let (client, server) = tokio::io::duplex(64 * 1024);
+);
+
+fn start(network: Network) -> Started {
+    start_with_buffer(network, 64 * 1024)
+}
+
+fn start_with_buffer(network: Network, buffer: usize) -> Started {
+    let (client, server) = tokio::io::duplex(buffer);
     let client = Mutex::new(Some(client));
     let connect = move || std::future::ready(Ok(client.lock().unwrap().take().unwrap()));
     let (stop, stopped) = watch::channel(false);
@@ -172,6 +176,20 @@ async fn stops_even_if_the_server_never_closes() {
 
     assert_eq!(stopped.elapsed(), Duration::from_secs(2));
     server.expect_close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn finishes_the_line_being_written_before_quitting() {
+    let network = network("partial", None, &[("#one", None)]);
+    let (mut server, stop, task) = start_with_buffer(network, 8);
+    // Lets the client fill the buffer and block halfway through NICK.
+    tokio::task::yield_now().await;
+
+    stop.send(true).unwrap();
+    register(&mut server).await;
+    server.expect("QUIT").await;
+    drop(server);
+    task.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
