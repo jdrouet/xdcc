@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, stat, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -29,6 +30,7 @@ const FILES = {
   StayBot: "made up stay.bin",
   KeysBot: "made up keys.bin",
   ShotBot: "made up shot.bin",
+  LargeBot: "made up large.bin",
 };
 
 start({
@@ -1069,5 +1071,56 @@ test("screenshots of the downloads", { skip: !screenshots && "XDCC_SCREENSHOTS i
       await page.screenshot({ path: path("remove") });
       await press(page, "Keep");
     }
+  }
+});
+
+const large = process.env.XDCC_LARGE;
+test("a file above 4 GiB is saved whole", { skip: !large && "XDCC_LARGE is not set" }, async (t) => {
+  const size = 4 * 1024 * MIB + 5;
+  // The file is on the disk twice: in the profile, then saved.
+  const { bavail, bsize } = await statfs(tmpdir());
+  if (bavail * bsize < 10e9) return t.skip("less than 10 GB free");
+  const long = 5 * 60_000;
+  const dir = await mkdtemp(join(tmpdir(), "xdcc-large-"));
+  let page;
+  try {
+    page = await found("made up large", { profile: join(dir, "profile"), downloadsPath: join(dir, "saved") });
+    page.context().setDefaultTimeout(long);
+    const sent = createHash("sha256");
+    const connected = offer("LargeBot", FILES.LargeBot, size);
+    await press(page, "Download");
+    const socket = await connected;
+    const filler = bytes(MIB);
+    const sending = (async () => {
+      for (let at = 0; at < size; at += MIB) {
+        // Numbered, so that a piece that is missing, twice or misplaced changes the hash.
+        const piece = Buffer.from(filler.subarray(0, Math.min(MIB, size - at)));
+        piece.writeUInt32LE(at / MIB, 0);
+        sent.update(piece);
+        if (!socket.write(piece)) await once(socket, "drain");
+      }
+      socket.end();
+    })();
+    await bounded(sending, "the bot to send everything", long);
+    await says(page, ENTRY, COMPLETE);
+
+    const [download] = await Promise.all([page.waitForEvent("download"), press(page, "Save to disk")]);
+    const path = await bounded(download.path(), "the saved file", long);
+    assert.equal(download.suggestedFilename(), FILES.LargeBot);
+    assert.equal((await stat(path)).size, size);
+    const saved = createHash("sha256");
+    await bounded(
+      (async () => {
+        for await (const chunk of createReadStream(path)) saved.update(chunk);
+      })(),
+      "the saved file to be read",
+      long,
+    );
+    const [expected, actual] = [sent.digest("hex"), saved.digest("hex")];
+    t.diagnostic(`${size} bytes, sent ${expected}, saved ${actual}`);
+    assert.equal(actual, expected);
+  } finally {
+    await page?.context().close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

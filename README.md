@@ -568,6 +568,12 @@ docker build -t xdcc . && cargo test -p xdcc-daemon --test it -- --ignored
 
 This also runs the test that relays more than 4 GiB over loopback.
 
+To save a file of more than 4 GiB from the browser, run this in `crates/xdcc-daemon/tests/browser`, after the setup of the gate. It needs 10 GB free on the disk.
+
+```sh
+XDCC_LARGE=1 node --test download.test.mjs
+```
+
 To build the Debian package from an archive, run `packaging/deb/build.sh <archive> <output.deb>` on Linux of the same architecture, with cargo-deb 3.8.0.
 
 To release, change the version in `crates/xdcc-daemon/Cargo.toml` and `Cargo.lock`, merge, then push the tag `vX.Y.Z`. The tag publishes the image, and a GitHub release with the programs, the Debian packages and their checksums. If a job fails, you can safely re-run the failed jobs within 7 days.

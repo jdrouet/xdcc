@@ -61,10 +61,10 @@ function sendFile(bot, send) {
   );
 }
 
-export function bounded(promise, what) {
+export function bounded(promise, what, limit = LIMIT) {
   let timer;
   const late = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out: ${what}`)), LIMIT);
+    timer = setTimeout(() => reject(new Error(`timed out: ${what}`)), limit);
   });
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
