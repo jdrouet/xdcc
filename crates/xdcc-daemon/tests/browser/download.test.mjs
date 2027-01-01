@@ -2628,3 +2628,205 @@ test("the result button of a second tab asks nothing, also once the first tab is
   // The requests of both tabs are counted together.
   assert.equal(downloadRequests(first).length, 1);
 });
+
+/** How to bring the partial file of a page to each state, and the buttons its entry then has. */
+const PARTIAL_STATES = {
+  interrupted: {
+    buttons: ["Resume", "Remove from browser"],
+    reach: (page) => says(page, ENTRY, keptText("10 KB", "100 KB")),
+  },
+  "will-resume": {
+    buttons: ["Stop trying"],
+    reach: async (page) => {
+      await scripted(page, [10 * K, 0]);
+      await press(page, "Resume");
+      await willResume(page, "10 KB", "100 KB", 1);
+    },
+  },
+  "asking-again": {
+    buttons: [],
+    reach: async (page) => {
+      await page.route("**/api/download*", () => {});
+      await press(page, "Resume");
+      await says(page, ENTRY, ASKING);
+    },
+  },
+  "another-tab": {
+    buttons: [],
+    reach: async (page) => {
+      await lock(page, id(1));
+      await press(page, "Resume");
+      await says(page, ENTRY, ELSEWHERE);
+    },
+  },
+  "not-continued": {
+    buttons: ["Resume", "Start again", "Remove from browser"],
+    reach: async (page) => {
+      await page.route("**/api/download*", (route) => json(route, 502, { error: "not_resumed" }));
+      await press(page, "Resume");
+      await says(page, ENTRY, notContinued("10 KB", "100 KB"));
+    },
+  },
+  "another-file": {
+    buttons: ["Start again", "Remove from browser"],
+    reach: async (page) => {
+      await page.route("**/api/download*", (route) => json(route, 409, { error: "other_file" }));
+      await press(page, "Resume");
+      await says(page, ENTRY, anotherFile("10 KB", "100 KB"));
+    },
+  },
+  "stopped-after-attempts": {
+    buttons: ["Resume", "Remove from browser"],
+    reach: async (page) => {
+      await scripted(page, [10 * K, 0]);
+      await press(page, "Resume");
+      for (let n = 1; n <= 5; n += 1) await tick(page, n);
+      await says(page, ENTRY, `${SPENT} ${CUT} ${keptText("10 KB", "100 KB")}`);
+    },
+  },
+};
+
+/** A signed in tab with a partial file of 10 KB of 100 KB. Collects what is announced from then on. */
+async function partialNamed(name) {
+  const page = await seeded([
+    [`${id(1)}.data`, 10 * K],
+    [`${id(1)}.part`, record(100 * K, { name })],
+  ]);
+  await page.goto(base);
+  await enter(page, TOKEN);
+  await page.locator("#query").waitFor();
+  await page.locator("#entries li").waitFor();
+  await page.evaluate(() => {
+    window.said = [];
+    const status = document.querySelector("#downloads-status");
+    new MutationObserver(() => window.said.push(status.textContent)).observe(status, { childList: true });
+  });
+  return page;
+}
+
+const dialogButtons = ["Remove from browser", "Start again"];
+
+test("each state of a partial file is announced once and fits a screen of 320px", async () => {
+  for (const colorScheme of ["light", "dark"]) {
+    for (const [state, { buttons: expected, reach }] of Object.entries(PARTIAL_STATES)) {
+      const page = await partialNamed(LONG);
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.emulateMedia({ colorScheme });
+      const overflow = (selector) => page.$eval(selector, (node) => node.scrollWidth - node.clientWidth);
+
+      await reach(page);
+
+      assert.deepEqual(await buttons(page), expected, state);
+      assert.equal(await overflow("html"), 0, state);
+      const said = await page.evaluate(() => window.said);
+      // Opening the page is no change.
+      const now = state === "interrupted" ? [] : [`${LONG}: ${await page.textContent(ENTRY)}`];
+      assert.deepEqual(said.filter((text) => text === now[0]), now, state);
+      assert.ok(said.every((text, i) => text !== said[i - 1]), state);
+      for (const opener of dialogButtons.filter((button) => expected.includes(button))) {
+        await press(page, opener);
+        assert.equal(await overflow("html"), 0, `${state} ${opener}`);
+        assert.equal(await overflow("#remove-dialog"), 0, `${state} ${opener}`);
+        await press(page, "Keep");
+      }
+      await page.context().close();
+    }
+  }
+});
+
+test("a partial file is resumed, started again, stopped and removed with the keyboard only", async () => {
+  const name = "part.bin";
+  const page = await partialNamed(name);
+  const key = (which) => page.keyboard.press(which);
+  const tabTo = async (label) => {
+    await key("Tab");
+    await focusIsOn(page, `${label} ${name}`);
+  };
+  const answer = async (status, body) => {
+    await page.unrouteAll();
+    await page.route("**/api/download*", (route) => json(route, status, body));
+  };
+  await answer(502, { error: "not_resumed" });
+  // From the search field back to the header, then to the entry.
+  await key("Shift+Tab");
+  await key("Shift+Tab");
+  await focusIsOn(page, "show-downloads");
+  await key("Enter");
+  await tabTo("Resume");
+
+  await key("Enter");
+  await says(page, ENTRY, notContinued("10 KB", "100 KB"));
+  await focusIsOn(page, "LI");
+  await tabTo("Resume");
+  await tabTo("Start again");
+  for (const keep of ["Enter", "Escape"]) {
+    await key("Enter");
+    assert.equal(await focused(page), "keep");
+    await key(keep);
+    await focusIsOn(page, `Start again ${name}`);
+  }
+  await answer(502, { error: "bot_offline" });
+  await key("Enter");
+  await key("Tab");
+  await key("Enter");
+  await says(page, ENTRY, `The bot is not on the network. Try again later, or choose another bot. ${keptText("10 KB", "100 KB")}`);
+  await focusIsOn(page, "LI");
+
+  await page.unrouteAll();
+  await scripted(page, [10 * K, 0]);
+  await tabTo("Resume");
+  await key("Enter");
+  await willResume(page, "10 KB", "100 KB", 1);
+  await focusIsOn(page, "LI");
+  await tabTo("Stop trying");
+  await key("Enter");
+  await says(page, ENTRY, keptText("10 KB", "100 KB"));
+  await focusIsOn(page, "LI");
+
+  // Another tab takes the file while the dialog is open.
+  await tabTo("Resume");
+  await tabTo("Remove from browser");
+  await key("Enter");
+  await lock(page, id(1));
+  await key("Tab");
+  await key("Enter");
+  await says(page, ENTRY, ELSEWHERE);
+  await focusIsOn(page, "LI");
+  await page.evaluate(() => window.release());
+  await says(page, ENTRY, keptText("10 KB", "100 KB"));
+
+  await tabTo("Resume");
+  await tabTo("Remove from browser");
+  await key("Enter");
+  await key("Tab");
+  await key("Enter");
+  await says(page, "#downloads-note", "No downloads in this browser.");
+  await focusIsOn(page, "downloads-title");
+});
+
+test("screenshots of a partial file", { skip: !screenshots && "XDCC_SCREENSHOTS is not set" }, async () => {
+  await mkdir(screenshots, { recursive: true });
+  for (const [state, { buttons: offered, reach }] of Object.entries(PARTIAL_STATES)) {
+    const page = await partialNamed("Made-up.Show.S01E02.720p.mkv");
+    await reach(page);
+    for (const [device, viewport] of [
+      ["phone", { width: 390, height: 844 }],
+      ["desktop", { width: 1280, height: 800 }],
+    ]) {
+      for (const colorScheme of ["light", "dark"]) {
+        await page.setViewportSize(viewport);
+        await page.emulateMedia({ colorScheme });
+        const path = (view) => join(screenshots, `${view}-${device}-${colorScheme}.png`);
+        await page.screenshot({ path: path(state), fullPage: true });
+        for (const opener of dialogButtons.filter((button) => offered.includes(button))) {
+          // The removal of a partial file looks the same from every state.
+          if (opener === "Remove from browser" && state !== "interrupted") continue;
+          await press(page, opener);
+          await page.screenshot({ path: path(opener === "Start again" ? `start-again-${state}` : "remove-partial") });
+          await press(page, "Keep");
+        }
+      }
+    }
+    await page.context().close();
+  }
+});
