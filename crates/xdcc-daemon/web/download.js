@@ -125,11 +125,12 @@ async function download({ id, mode, token, pack, announced, reserved }, director
     expect(null);
   };
 
-  const pause = (delay) =>
+  // The page ends the wait early with its number.
+  const pause = (delay, n) =>
     new Promise((resolve) => {
       const timer = setTimeout(resolve, delay);
       expect = (message) => {
-        if (message !== null) return;
+        if (message !== null && message.now !== n) return;
         clearTimeout(timer);
         resolve();
       };
@@ -309,10 +310,11 @@ async function download({ id, mode, token, pack, announced, reserved }, director
       if (failures === WAITS.length) return fail({ ...failure, spent: "failures" });
       if (attempts === MOST_ATTEMPTS) return fail({ ...failure, spent: "attempts" });
 
-      postMessage({ state: "retry", record, stored, attempt: failures + 1, at: Date.now() + WAITS[failures] });
-      await pause(WAITS[failures]);
+      const wait = attempts + 1;
+      postMessage({ state: "retry", record, stored, wait, attempt: failures + 1, at: Date.now() + WAITS[failures] });
+      await pause(WAITS[failures], wait);
       if (stopped) return fail({ code: "stopped" });
-      const answer = await ask(attempts + 1);
+      const answer = await ask(wait);
       if (stopped) return fail({ code: "stopped" });
       if (answer.token === null) return fail({ code: "no_token" });
       const missing = record.size - stored;

@@ -2511,3 +2511,120 @@ test("three cuts resume by themselves, and the file has the bytes of the bot", a
   assert.equal(sha256((await saved(page)).data), sha256(content));
   assert.deepEqual(await waits(page), [35, 35, 35]);
 });
+
+const TAR = "Made-up.File.tar";
+
+/** A signed in page on the result of `TAR`, with partial files of 1 KB of 2 KB, by what their records change. */
+async function resultOf(...partials) {
+  const page = await seeded(
+    partials.flatMap((more, i) => [
+      [`${id(i + 1)}.data`, 1024],
+      [`${id(i + 1)}.part`, record(2048, { name: TAR, ...more })],
+    ]),
+  );
+  await page.goto(base);
+  await enter(page, TOKEN);
+  await search(page, "made up tar");
+  await says(page, "#results-title", '1 pack for "made up tar"');
+  await page.locator("#entries li").nth(partials.length - 1).waitFor();
+  return page;
+}
+
+test("Download on the result of an interrupted pack resumes the newest partial file of it", async () => {
+  const page = await resultOf({ started: 1 }, { started: 2 });
+  let asked;
+  await page.route("**/api/download*", (route) => {
+    asked = route.request();
+    return route.fulfill({ status: 200, body: Buffer.alloc(2048) });
+  });
+
+  await press(page, "Download");
+
+  await says(page, RESULT, COMPLETE);
+  await says(page, ENTRY, COMPLETE);
+  assert.equal(new URL(asked.url()).searchParams.get("name"), TAR);
+  assert.equal(downloadRequests(page).length, 1);
+  assert.equal(await page.locator("#entries li").count(), 2);
+  assert.deepEqual(
+    (await storedNames(page)).filter((name) => name.endsWith(".done")),
+    [`${id(2)}.done`],
+  );
+});
+
+test("Download starts a new file for another name or pack, and for a file that cannot go on", async () => {
+  for (const [more, mark] of [
+    [{ name: "older.bin" }, false],
+    [{ number: 2 }, false],
+    [{}, true],
+  ]) {
+    const page = await seeded([
+      [`${id(1)}.data`, 1024], [`${id(1)}.part`, record(2048, { name: TAR, ...more })],
+      ...(mark ? [[`${id(1)}.other`, ""]] : []),
+    ]);
+    await page.goto(base);
+    await enter(page, TOKEN);
+    await search(page, "made up tar");
+    await page.locator("#entries li").waitFor();
+    await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: "abc" }));
+
+    await press(page, "Download");
+
+    await says(page, RESULT, COMPLETE);
+    assert.equal(downloadRequests(page).length, 1);
+    assert.ok(!downloadRequests(page)[0].includes("name="));
+    assert.equal(await page.locator("#entries li").count(), 2);
+    await page.context().close();
+  }
+});
+
+test("Download on the result of a download that waits asks at once", async () => {
+  const page = await downloading([10 * K, 100 * K]);
+  await willResume(page, "10 KB", "100 KB", 1);
+  await search(page, "made up tar");
+  await says(page, "#results-title", '1 pack for "made up tar"');
+
+  await press(page, "Download");
+
+  await says(page, RESULT, COMPLETE);
+  assert.deepEqual(await froms(page), [0, 10 * K]);
+  assert.equal(await page.locator("#entries li").count(), 1);
+});
+
+test("the end of another wait does not end this one", async () => {
+  const page = await downloading([10 * K]);
+  await willResume(page, "10 KB", "100 KB", 1);
+
+  await page.evaluate(() => {
+    const worker = window.workers.at(-1);
+    window.states = [];
+    worker.addEventListener("message", ({ data }) => window.states.push(data.state));
+    worker.postMessage({ now: 2 });
+    worker.postMessage({ stop: true });
+  });
+
+  await says(page, ENTRY, keptText("10 KB", "100 KB"));
+  assert.deepEqual(await page.evaluate(() => window.states), ["interrupted"]);
+});
+
+test("the result button of a second tab asks nothing, also once the first tab is done", async () => {
+  const first = await resultOf({});
+  const second = await first.context().newPage();
+  await second.goto(base);
+  await enter(second, TOKEN);
+  await search(second, "made up tar");
+  await says(second, ENTRY, KEPT);
+  let take;
+  const held = new Promise((caught) => (take = caught));
+  await first.route("**/api/download*", take);
+  await press(first, "Download");
+  const route = await bounded(held, "the request of the first tab");
+
+  await press(second, "Download");
+
+  await says(second, RESULT, ELSEWHERE);
+  await json(route, 500, { error: "internal" });
+  await says(second, RESULT, KEPT);
+  await says(second, ENTRY, KEPT);
+  // The requests of both tabs are counted together.
+  assert.equal(downloadRequests(first).length, 1);
+});

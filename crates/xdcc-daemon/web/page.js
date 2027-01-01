@@ -570,6 +570,7 @@ function follow(download, job) {
       download.told ??= new Set();
       describe(download, data.record);
       download.written = data.stored;
+      download.wait = data.wait;
       const text = `The download was interrupted. ${amount(data.stored)} of ${amount(data.record.size)} are kept. The page tries again after ${clock.format(data.at)}, attempt ${data.attempt} of 5. Keep this page open.`;
       paint(download, "retry", text);
     } else if (data.state === "ask") {
@@ -604,6 +605,24 @@ let persisted = null;
 function startDownload(pack, result) {
   for (const old of kept) {
     if (old.key === packKey(pack) && isOver(old)) forgetDownload(old);
+  }
+  // A second partial file of the same pack would be of no use.
+  const [earlier] = [...kept]
+    .filter(
+      ({ key, name, state }) =>
+        key === packKey(pack) && name === pack.file_name && (state === "interrupted" || state === "retry"),
+    )
+    .sort((a, b) => b.started - a.started);
+  if (earlier !== undefined) {
+    result.download = earlier;
+    earlier.result = result;
+    if (earlier.state === "retry") {
+      earlier.worker.postMessage({ now: earlier.wait });
+      paint(earlier, earlier.state, earlier.text, earlier.message);
+    } else {
+      transfer(earlier, "resume");
+    }
+    return;
   }
   const download = { id: crypto.randomUUID(), name: pack.file_name, started: Date.now(), result };
   result.download = download;
