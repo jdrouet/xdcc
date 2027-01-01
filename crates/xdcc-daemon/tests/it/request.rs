@@ -572,3 +572,21 @@ async fn gives_up_on_a_request_still_waiting_for_its_turn() {
     }
     sync(&mut daemon.server).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_withdrawal_follows_a_bot_that_changes_its_nickname() {
+    let mut daemon = joined("request-withdraw-renamed").await;
+    let mut asked = Vec::new();
+    for bot in ["a", "b", "c"] {
+        asked.push(daemon.ask(bot));
+        let line = format!("PRIVMSG {bot} :XDCC SEND #12");
+        daemon.server.expect(&line).await;
+    }
+
+    cancel(asked.remove(0)).await;
+    sync(&mut daemon.server).await;
+    daemon.server.send(":a!p@host.example NICK :a2").await;
+
+    daemon.server.expect("PRIVMSG a2 :XDCC REMOVE 12").await;
+    daemon.server.expect("PRIVMSG a2 :XDCC CANCEL").await;
+}

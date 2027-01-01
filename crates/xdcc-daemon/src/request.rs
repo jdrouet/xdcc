@@ -169,7 +169,8 @@ pub(crate) struct Requests<'a> {
     network: &'a Network,
     /// One per bot, the oldest first.
     slots: Vec<Slot>,
-    withdrawals: VecDeque<Line>,
+    /// The bot and the text, so that they follow a bot that changes its nickname.
+    withdrawals: VecDeque<(String, String)>,
 }
 
 impl<'a> Requests<'a> {
@@ -261,11 +262,19 @@ impl<'a> Requests<'a> {
             }
             "NICK" => {
                 let renamed = param(0);
+                if !addressable(renamed) {
+                    return;
+                }
                 if let Some(at) = self.find(sender, casemapping)
-                    && addressable(renamed)
                     && let Some(slot) = self.slots.get_mut(at)
                 {
                     slot.bot = renamed.to_owned();
+                }
+                let old = casemapping.fold(sender);
+                for (bot, _) in &mut self.withdrawals {
+                    if casemapping.fold(bot) == old {
+                        *bot = renamed.to_owned();
+                    }
                 }
             }
             "QUIT" => {
@@ -323,8 +332,10 @@ impl<'a> Requests<'a> {
 
     /// The next line to send, withdrawals first.
     pub(crate) fn next_line(&mut self) -> Option<Line> {
-        if let Some(line) = self.withdrawals.pop_front() {
-            return Some(line);
+        while let Some((bot, text)) = self.withdrawals.pop_front() {
+            if let Ok(line) = Line::new("PRIVMSG", &[&bot, &text]) {
+                return Some(line);
+            }
         }
         loop {
             let waiting = |slot: &Slot| matches!(slot.state, State::Waiting(_));
@@ -416,10 +427,8 @@ impl<'a> Requests<'a> {
         let slot = self.slots.get_mut(at)?;
         let remove = format!("XDCC REMOVE {}", slot.number.get());
         // In this order, so that nothing starts from the queue in between.
-        for text in [remove.as_str(), "XDCC CANCEL"] {
-            if let Ok(line) = Line::new("PRIVMSG", &[&slot.bot, text]) {
-                self.withdrawals.push_back(line);
-            }
+        for text in [remove, "XDCC CANCEL".to_owned()] {
+            self.withdrawals.push_back((slot.bot.clone(), text));
         }
         let withdrawn = State::Withdrawn(now + RESERVATION);
         Some(mem::replace(&mut slot.state, withdrawn))
