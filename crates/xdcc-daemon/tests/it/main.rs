@@ -1,6 +1,7 @@
 mod announcement;
 mod cli;
 mod config;
+mod fake_bot;
 mod fake_server;
 mod index;
 mod irc;
@@ -10,6 +11,7 @@ mod offer;
 mod request;
 mod search;
 mod tls;
+mod transfer;
 mod web;
 
 /// A directory of its own for each test.

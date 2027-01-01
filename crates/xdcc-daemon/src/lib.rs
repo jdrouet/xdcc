@@ -7,6 +7,7 @@ pub mod network;
 pub mod offer;
 pub mod request;
 pub mod search;
+pub mod transfer;
 pub mod web;
 
 use std::io;
