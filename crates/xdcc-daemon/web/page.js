@@ -254,7 +254,7 @@ const isError = (download) =>
 
 function write(lines, download) {
   lines.state.textContent = download?.text ?? "";
-  lines.state.classList.toggle("error", download !== null && isError(download));
+  lines.state.classList.toggle("error", Boolean(download && isError(download)));
   lines.answer.hidden = !download?.message;
   lines.said.textContent = download?.message ?? "";
 }

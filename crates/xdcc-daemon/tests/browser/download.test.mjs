@@ -306,6 +306,7 @@ test("a cut transfer is never complete and keeps its partial file", async () => 
   await page.reload();
 
   await says(page, ENTRY, kept);
+  assert.equal(await page.locator("#entries .state.error").count(), 0);
   assert.equal(await control(page, "Save to disk").count(), 0);
   await control(page, "Resume").waitFor();
 });
