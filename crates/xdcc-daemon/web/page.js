@@ -32,6 +32,7 @@ const keepButton = byId("keep");
 const removeButton = byId("remove");
 
 const dates = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" });
+const clock = new Intl.DateTimeFormat("en-GB", { timeStyle: "medium" });
 
 let token = sessionStorage.getItem(KEY);
 // The only request whose answer still counts.
@@ -264,7 +265,10 @@ function warnBeforeLeaving(event) {
   event.returnValue = true;
 }
 
-const isBusy = ({ state }) => ["checking", "waiting", "asking", "running"].includes(state);
+// A transfer is under way or about to go on: its missing bytes are reserved.
+const holdsRoom = ({ state }) => state === "running" || state === "retry" || state === "asking";
+
+const isBusy = (download) => download.state === "checking" || download.state === "waiting" || holdsRoom(download);
 
 // Shows the state in the entry and in the result that started the download.
 function paint(download, state, text = STATES[state], message = "") {
@@ -280,12 +284,16 @@ function paint(download, state, text = STATES[state], message = "") {
   entry.remove.hidden = entry.save.hidden && !isPartial(download);
   entry.resume.hidden = state !== "interrupted" && state !== "not_resumed";
   entry.again.hidden = state !== "not_resumed" && state !== "other_file";
+  entry.stop.hidden = state !== "retry";
   entry.dismiss.hidden = !isOver(download);
   const name = clean(download.name);
-  for (const node of [entry.save, entry.resume, entry.again, entry.remove, entry.dismiss]) label(node, name);
+  for (const node of [entry.save, entry.resume, entry.again, entry.stop, entry.remove, entry.dismiss]) label(node, name);
   // The focused button is gone: stay on its entry.
   if (entry.node.contains(focused) && focused.hidden) entry.node.focus();
-  if (changed) {
+  // Automatic attempts would talk too much: of what repeats, each state is said once.
+  const repeated = download.told !== undefined && (state === "asking" || download.told.has(state));
+  if (state === "retry" || state === "running") download.told?.add(state);
+  if (changed && !repeated) {
     const said = message === "" ? "" : ` Received from IRC: "${message}"`;
     downloadsStatus.textContent = `${name}: ${text}${said}`;
   }
@@ -336,6 +344,11 @@ function reason({ code, max, size: bytes, free }) {
 
 const said = ({ message }) => (typeof message === "string" ? clean(message) : "");
 
+const SPENT = new Map([
+  ["failures", "Stopped after 5 attempts without progress. "],
+  ["attempts", "Stopped after 50 attempts. "],
+]);
+
 // What a partial file is, by its state.
 function partialText(state, { written, size: bytes }) {
   const kept = `${amount(written)} of ${amount(bytes)}`;
@@ -355,7 +368,8 @@ function interrupt(download, failure) {
   // These two codes are said by the text of their state.
   download.reason = failure !== undefined && code !== "other_file" && code !== "not_resumed";
   const text = partialText(state, download);
-  paint(download, state, download.reason ? `${reason(failure)} ${text}` : text, said(failure ?? {}));
+  const why = download.reason ? `${SPENT.get(failure.spent) ?? ""}${reason(failure)} ` : "";
+  paint(download, state, why + text, said(failure ?? {}));
 }
 
 // A stored name gets what safe_name does in the daemon before it names a file on the disk.
@@ -391,10 +405,11 @@ function work(job, receive) {
     receive({ state: "crashed" });
   };
   worker.onmessage = ({ data }) => {
-    if (!["waiting", "running", "progress", "elsewhere"].includes(data.state)) worker.terminate();
+    if (!["waiting", "running", "progress", "retry", "ask", "elsewhere"].includes(data.state)) worker.terminate();
     receive(data);
   };
   worker.postMessage(job);
+  return worker;
 }
 
 const REMOVAL_FAILED = "The browser could not remove this file. Another tab may be using it. Try again.";
@@ -515,9 +530,10 @@ function addEntry(pack, download) {
   entry.save = button("Save to disk", () => save(download));
   entry.resume = button("Resume", () => transfer(download, "resume"));
   entry.again = button("Start again", () => confirmStartAgain(download));
+  entry.stop = button("Stop trying", () => download.worker.postMessage({ stop: true }));
   entry.remove = button("Remove from browser", () => confirmRemoval(download));
   entry.dismiss = button("Dismiss", () => forgetDownload(download));
-  node.append(entry.state, entry.answer, field(entry.save, entry.resume, entry.again, entry.remove, entry.dismiss));
+  node.append(entry.state, entry.answer, field(entry.save, entry.resume, entry.again, entry.stop, entry.remove, entry.dismiss));
   download.entry = entry;
   kept.add(download);
   const older = [...entries.children].find((other) => Number(other.dataset.started) < download.started);
@@ -526,19 +542,22 @@ function addEntry(pack, download) {
   downloadsSection.hidden = false;
 }
 
-// What the running downloads of this tab still have to write.
-const reservedRoom = () =>
+// What the other downloads of this tab still have to write.
+const reservedRoom = (asker) =>
   [...kept].reduce(
-    (sum, { state, size: bytes, written }) => sum + (state === "running" || state === "asking" ? bytes - written : 0),
+    (sum, download) => sum + (download !== asker && holdsRoom(download) ? download.size - download.written : 0),
     0,
   );
 
 // Follows a transfer, new or resumed, to its end.
 function follow(download, job) {
   const resuming = job.mode === "resume";
-  work(job, (data) => {
+  // The token that the worker has.
+  let sent = job.token;
+  download.told = undefined;
+  download.worker = work(job, (data) => {
     if (data.state === "waiting") {
-      paint(download, resuming ? "asking" : "waiting");
+      paint(download, resuming || data.again ? "asking" : "waiting");
     } else if (data.state === "progress") {
       download.written = data.written;
     } else if (data.state === "running") {
@@ -547,25 +566,35 @@ function follow(download, job) {
       download.other = false;
       describe(download, data.record);
       paint(download, "running");
+    } else if (data.state === "retry") {
+      download.told ??= new Set();
+      describe(download, data.record);
+      download.written = data.stored;
+      const text = `The download was interrupted. ${amount(data.stored)} of ${amount(data.record.size)} are kept. The page tries again after ${clock.format(data.at)}, attempt ${data.attempt} of 5. Keep this page open.`;
+      paint(download, "retry", text);
+    } else if (data.state === "ask") {
+      sent = token;
+      download.worker.postMessage({ n: data.n, token, reserved: reservedRoom(download) });
     } else if (data.state === "interrupted" && "code" in data) {
       describe(download, data.record);
       download.written = data.stored;
       // Kept without a mark on the disk until the page closes.
       download.other ||= data.other;
-      interrupt(download, data);
+      // Nothing is said of a stop: the user asked for it.
+      interrupt(download, data.code === "stopped" ? undefined : data);
     } else if (["complete", "interrupted", "absent", "elsewhere"].includes(data.state)) {
       found(download, data);
     } else {
       const failure = { code: data.state === "unreadable" ? "write" : data.code ?? "unreachable" };
       if (data.state === "failed") {
         paint(download, "failed", reason(data), said(data));
-      } else if (job.mode !== "new" || download.state === "running") {
+      } else if (job.mode !== "new" || holdsRoom(download)) {
         interrupt(download, failure);
       } else {
         paint(download, "failed", reason(failure));
       }
     }
-    if (data.code === "401" && token === job.token) expired();
+    if (data.code === "401" && token === sent) expired();
   });
 }
 

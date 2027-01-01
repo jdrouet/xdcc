@@ -38,6 +38,7 @@ const FILES = {
   GoneTabBot: "made up gone tab.bin",
   RefuseBot: "made up refused.bin",
   ChangeBot: "made up changed.bin",
+  ThriceBot: "made up thrice.bin",
 };
 
 start({
@@ -295,8 +296,8 @@ test("a cut transfer is never complete and keeps its partial file", async () => 
   socket.destroy();
 
   const kept = keptText("512 KB", "1 MB");
-  await says(page, ENTRY, `${CUT} ${kept}`);
-  await says(page, RESULT, `${CUT} ${kept}`);
+  await stopTrying(page, "512 KB", "1 MB");
+  await says(page, RESULT, kept);
   assert.deepEqual(Object.values(await files(page)).sort((a, b) => b - a)[0], MIB / 2);
   assert.deepEqual((await storedNames(page)).map((name) => name.slice(36)), [".data", ".part"]);
   assert.equal(await control(page, "Save to disk").count(), 0);
@@ -327,7 +328,7 @@ test("180 seconds without a byte or an answer end a download", async () => {
   const connected = offer("SilentBot", FILES.SilentBot, MIB);
   await press(page, "Download");
   (await connected).write(bytes(MIB / 2));
-  await says(page, ENTRY, `${CUT} ${keptText("512 KB", "1 MB")}`);
+  await stopTrying(page, "512 KB", "1 MB");
 
   await page.unrouteAll();
   await inWorker(page, short(200));
@@ -1446,7 +1447,7 @@ test("a download cut twice and resumed twice has the bytes of the bot", async ()
   // Every 4 MiB, without waiting for the end.
   await page.waitForFunction((mib) => window.flushed.some((at) => at >= 8 * mib), MIB);
   socket.destroy();
-  await says(page, ENTRY, `${CUT} ${keptText("9 MB", "20 MB")}`);
+  await stopTrying(page, "9 MB", "20 MB");
   // And on the cut.
   await page.waitForFunction((size) => window.flushed.includes(size), 9 * MIB);
 
@@ -1459,7 +1460,7 @@ test("a download cut twice and resumed twice has the bytes of the bot", async ()
     if (to < 20) {
       await hasBytes(page, to * MIB);
       socket.destroy();
-      await says(page, ENTRY, `${CUT} ${keptText("14 MB", "20 MB")}`);
+      await stopTrying(page, "14 MB", "20 MB");
     }
   }
   socket.end();
@@ -1862,7 +1863,8 @@ async function cut(words, bot, content, stored, kept) {
   socket.write(content.subarray(0, stored));
   await hasBytes(page, stored);
   socket.destroy();
-  await says(page, ENTRY, `${CUT} ${kept}`);
+  await press(page, "Stop trying");
+  await says(page, ENTRY, kept);
   return page;
 }
 
@@ -2102,4 +2104,410 @@ test("a crash between the steps of a start again shows no old byte under the new
     await says(page, ENTRY, text);
     await says(page, "#entries .name", name);
   }
+});
+
+// Test clock: the waits between attempts end when `tick` says so.
+const CLOCK = `
+  const told = new BroadcastChannel("told");
+  const real = setTimeout;
+  let due = null;
+  self.setTimeout = (run, delay) => {
+    if (![35000, 60000, 120000, 240000, 300000].includes(delay)) return real(run, delay);
+    due = run;
+    told.postMessage({ wait: delay / 1000 });
+    return 0;
+  };
+  new BroadcastChannel("tick").onmessage = ({ data }) => {
+    for (let i = 0; i < data; i += 1) due();
+  };
+`;
+
+/**
+ * One step for each request of a worker, the last one for all that follow. A number is a transfer
+ * of that many bytes, cut unless it reaches the end. `{ stall }` sends them, then nothing.
+ */
+const fake = (steps, size) => `
+  const steps = ${JSON.stringify(steps)};
+  let at = 0;
+  self.fetch = async (url, { headers, signal, cache }) => {
+    const step = steps[Math.min(at++, steps.length - 1)];
+    const from = Number(/\\d+/.exec(headers.Range ?? "")?.[0] ?? 0);
+    const size = Number(new URL(url, location).searchParams.get("size") ?? ${size});
+    told.postMessage({ request: from, cache });
+    if (step === "down") throw new TypeError("no answer");
+    const aborted = (fail) => signal.addEventListener("abort", () => fail(signal.reason));
+    if (step === "hang") return new Promise((_, reject) => aborted(reject));
+    if (step.status) return new Response(step.body ?? JSON.stringify({ error: step.error }), step);
+    const length = Math.min(step.stall ?? step, size - from);
+    let sent = false;
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          if (!sent && length > 0) {
+            sent = true;
+            return controller.enqueue(new Uint8Array(length));
+          }
+          if (from + length === size) return controller.close();
+          if (step.stall === undefined) return controller.error(new TypeError("cut"));
+          return new Promise(() => aborted((reason) => controller.error(reason)));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const range = from > 0 && { "Content-Range": "bytes " + from + "-" + (size - 1) + "/" + size };
+    const answered = { "Content-Length": size - from, "Content-Disposition": "attachment; filename*=UTF-8''Made-up.File.tar", ...range };
+    return new Response(body, { status: from > 0 ? 206 : 200, headers: answered });
+  };
+`;
+
+const K = 1024;
+
+/** Collects what the workers made from now on tell the test. */
+const listen = (page) =>
+  page.evaluate(() => {
+    window.told = [];
+    window.workers = [];
+    window.ended = [];
+    // Once for each page.
+    if (window.clockTick) return;
+    new BroadcastChannel("told").onmessage = ({ data }) => window.told.push(data);
+    window.clockTick = new BroadcastChannel("tick");
+    window.Worker = class extends Worker {
+      constructor(url) {
+        super(url);
+        window.workers.push(this);
+        this.addEventListener("message", ({ data }) => {
+          if (["complete", "interrupted", "failed"].includes(data.state)) window.ended.push(data.state);
+        });
+      }
+    };
+  });
+
+async function scripted(page, steps, { size = 100 * K, more = "" } = {}) {
+  await page.unrouteAll();
+  await inWorker(page, CLOCK + fake(steps, size) + more);
+  await listen(page);
+}
+
+const waits = (page) => page.evaluate(() => window.told.filter((m) => m.wait).map((m) => m.wait));
+const froms = (page) => page.evaluate(() => window.told.filter((m) => "request" in m).map((m) => m.request));
+
+/** Ends the `n`-th wait, whose timer fires `times` times. */
+async function tick(page, n, times = 1) {
+  await page.waitForFunction((n) => window.told.filter((m) => m.wait).length >= n, n);
+  await page.evaluate((times) => window.clockTick.postMessage(times), times);
+}
+
+const willResumeText = (stored, size, attempt) =>
+  new RegExp(
+    `^The download was interrupted\\. ${stored} of ${size} are kept\\. The page tries again after \\d\\d:\\d\\d:\\d\\d, attempt ${attempt} of 5\\. Keep this page open\\.$`,
+  );
+const willResume = (page, stored, size, attempt) =>
+  page.waitForFunction(
+    ([selector, pattern]) => new RegExp(pattern).test(document.querySelector(selector)?.textContent),
+    [ENTRY, willResumeText(stored, size, attempt).source],
+  );
+
+/** Waits for the announce of the next attempt, and gives it up. */
+async function stopTrying(page, stored, size) {
+  await willResume(page, stored, size, 1);
+  await press(page, "Stop trying");
+  await says(page, ENTRY, keptText(stored, size));
+}
+
+const SPENT = "Stopped after 5 attempts without progress.";
+
+/** A signed in page whose workers follow `steps`, after "Download". */
+async function downloading(steps, options) {
+  const page = await found("made up file");
+  await scripted(page, steps, options);
+  await press(page, "Download");
+  return page;
+}
+
+test("5 attempts in a row without progress end them, and progress or Resume counts again", async () => {
+  const page = await downloading([10 * K, 0, 0, 0, 0, 10 * K, 0]);
+
+  for (const [n, attempt, stored] of [
+    [1, 1, "10 KB"],
+    [2, 2, "10 KB"],
+    [3, 3, "10 KB"],
+    [4, 4, "10 KB"],
+    [5, 5, "10 KB"],
+    [6, 1, "20 KB"],
+    [7, 2, "20 KB"],
+    [8, 3, "20 KB"],
+    [9, 4, "20 KB"],
+    [10, 5, "20 KB"],
+  ]) {
+    await willResume(page, stored, "100 KB", attempt);
+    assert.equal(await warns(page), true);
+    // The lock is kept through the waits.
+    assert.equal(await page.evaluate(async () => (await navigator.locks.query()).held.length), 1);
+    await tick(page, n);
+  }
+
+  const kept = keptText("20 KB", "100 KB");
+  await says(page, ENTRY, `${SPENT} ${CUT} ${kept}`);
+  assert.equal(await warns(page), false);
+  assert.deepEqual(await waits(page), [35, 60, 120, 240, 300, 35, 60, 120, 240, 300]);
+  assert.deepEqual(await froms(page), [0, ...Array(5).fill(10 * K), ...Array(5).fill(20 * K)]);
+  assert.deepEqual(await page.evaluate(() => window.told.filter((m) => m.cache).map((m) => m.cache)), Array(11).fill("no-store"));
+  assert.deepEqual(await page.evaluate(() => window.ended), ["interrupted"]);
+  await released(page);
+
+  await press(page, "Resume");
+  await willResume(page, "10 KB", "100 KB", 1);
+});
+
+test("there are 50 attempts in all, even with progress", async () => {
+  const page = await downloading([1]);
+
+  for (let n = 1; n <= 50; n += 1) await tick(page, n);
+
+  await says(page, ENTRY, `Stopped after 50 attempts. ${CUT} ${keptText("0 KB", "100 KB")}`);
+  assert.deepEqual(await froms(page), Array.from({ length: 51 }, (_, i) => i));
+  assert.equal((await files(page))[(await storedNames(page))[0]], 51);
+});
+
+test("a file that arrives in pieces is complete after more than 5 attempts", async () => {
+  const page = await downloading([10 * K]);
+
+  for (let n = 1; n <= 9; n += 1) await tick(page, n);
+
+  await says(page, ENTRY, COMPLETE);
+  assert.deepEqual(await waits(page), Array(9).fill(35));
+});
+
+test("a daemon that stays away gets 5 attempts, and Resume works once it is back", async () => {
+  const page = await downloading([10 * K, "down"]);
+
+  for (let n = 1; n <= 5; n += 1) await tick(page, n);
+
+  await says(page, ENTRY, `${SPENT} ${UNREACHABLE} ${keptText("10 KB", "100 KB")}`);
+  assert.deepEqual(await waits(page), [35, 60, 120, 240, 300]);
+  assert.equal((await froms(page)).length, 6);
+  await scripted(page, [100 * K]);
+  await press(page, "Resume");
+  await says(page, ENTRY, COMPLETE);
+});
+
+test("each cause that can go away by itself is tried again", async () => {
+  const page = await interrupted(K, 100 * K);
+  for (const step of [
+    0,
+    "down",
+    { status: 409, error: "bot_busy" },
+    ...["bot_offline", "bot_queued", "bot_refused", "transfer_failed", "made_up"].map((error) => ({ status: 502, error })),
+    ...["network_down", "too_many_downloads", "unavailable"].map((error) => ({ status: 503, error })),
+    { status: 504, error: "bot_silent" },
+    { status: 502, body: "<h1>Bad gateway</h1>" },
+  ]) {
+    await scripted(page, [10 * K, step]);
+    await press(page, "Resume");
+    await willResume(page, "10 KB", "100 KB", 1);
+    await tick(page, 1);
+    await willResume(page, "10 KB", "100 KB", 2);
+    await press(page, "Stop trying");
+    await says(page, ENTRY, keptText("10 KB", "100 KB"));
+  }
+});
+
+test("each other cause ends the attempts at once", async () => {
+  const page = await interrupted(K, 100 * K);
+  const kept = keptText("10 KB", "100 KB");
+  const failing = (method) => `
+    const method = FileSystemSyncAccessHandle.prototype.${method};
+    FileSystemSyncAccessHandle.prototype.${method} = function (...given) {
+      if (at > 1) throw new DOMException("no", "InvalidStateError");
+      return method.apply(this, given);
+    };`;
+  const noRoom = `let estimates = 0;
+    StorageManager.prototype.estimate = async () => ({ quota: ++estimates > 1 ? 1024 : 1e12, usage: 0 });`;
+  const refused = (status, error) => ({ status, error });
+  const WRITE = "The browser could not write the file.";
+  for (const [step, text, more] of [
+    [refused(400, "invalid_pack"), "The daemon cannot read this request. Search again and retry."],
+    [refused(404, "unknown_pack"), "This pack is no longer in the index. Search again."],
+    [refused(502, "no_such_pack"), "The bot says that this pack does not exist. Its list may have changed."],
+    [refused(502, "offer_refused"), "The bot offered the file in a way that the daemon does not support. Choose another bot."],
+    [refused(502, "address_refused"), "The bot gave a private address, and the daemon does not connect to those. Choose another bot."],
+    [refused(500, "internal"), UNKNOWN],
+    [{ status: 200, body: "abc" }, NO_SIZE],
+    [{ status: 200, headers: { "Content-Length": 100 * K } }, NOT_REST],
+    [0, `Not enough room in the browser. The rest of this file needs 90 KB, and the browser reports about 1 KB left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk.`, noRoom],
+    [K, WRITE, failing("write")],
+    // A flush that fails on a cut.
+    [0, WRITE, failing("flush")],
+  ]) {
+    await scripted(page, [10 * K, step], { more });
+    await press(page, "Resume");
+    await tick(page, 1);
+    await says(page, ENTRY, `${text} ${kept}`);
+    assert.deepEqual(await page.evaluate(() => window.ended), ["interrupted"]);
+    await released(page);
+  }
+
+  await scripted(page, [10 * K, refused(502, "not_resumed")]);
+  await press(page, "Resume");
+  await tick(page, 1);
+  await says(page, ENTRY, notContinued("10 KB", "100 KB"));
+
+  await scripted(page, [10 * K, refused(401, "invalid_token")]);
+  await press(page, "Resume");
+  await tick(page, 1);
+  await says(page, ENTRY, `${REFUSED_TOKEN} ${kept}`);
+  await says(page, "#token-status", "The daemon no longer accepts this token. Enter it again.");
+  await enter(page, TOKEN);
+  await page.locator("#query").waitFor();
+
+  await scripted(page, [10 * K, refused(409, "other_file")]);
+  await press(page, "Resume");
+  await tick(page, 1);
+  await says(page, ENTRY, anotherFile("10 KB", "100 KB"));
+  assert.ok((await storedNames(page)).includes(`${id(1)}.other`));
+});
+
+test("each attempt asks for the token of the tab, and without one there is none", async () => {
+  const page = await downloading([10 * K, 0, 100 * K]);
+  await willResume(page, "10 KB", "100 KB", 1);
+
+  await press(page, "Forget token");
+  await enter(page, TOKEN);
+  await page.locator("#query").waitFor();
+  await tick(page, 1);
+  await willResume(page, "10 KB", "100 KB", 2);
+  await press(page, "Forget token");
+  await tick(page, 2);
+
+  await says(page, ENTRY, `${NO_TOKEN} ${keptText("10 KB", "100 KB")}`);
+  assert.equal((await froms(page)).length, 2);
+});
+
+test("a timer that is very late gives one request, and the next wait starts after it", async () => {
+  const page = await downloading([10 * K, 0]);
+
+  await tick(page, 1, 3);
+
+  await willResume(page, "10 KB", "100 KB", 2);
+  assert.deepEqual(await waits(page), [35, 60]);
+  assert.equal((await froms(page)).length, 2);
+});
+
+const stop = (page) => page.evaluate(() => window.workers.at(-1).postMessage({ stop: true }));
+
+/** What a stop leaves: one last message, `requests` requests and a free lock. */
+async function stopped(page, kept, requests) {
+  await says(page, ENTRY, kept);
+  assert.deepEqual(await page.evaluate(() => window.ended), ["interrupted"]);
+  assert.equal((await froms(page)).length, requests);
+  assert.equal(await warns(page), false);
+  await released(page);
+}
+
+test("Stop trying ends the wait, and nothing is asked after it", async () => {
+  const page = await downloading([10 * K]);
+  await willResume(page, "10 KB", "100 KB", 1);
+  await control(page, "Stop trying").focus();
+
+  await page.keyboard.press("Enter");
+
+  await stopped(page, keptText("10 KB", "100 KB"), 1);
+  await focusIsOn(page, "LI");
+  assert.deepEqual(await buttons(page), ["Resume", "Remove from browser"]);
+  await tick(page, 1);
+  assert.equal((await froms(page)).length, 1);
+});
+
+test("a stop ends a download during the ask for the token, a request and a transfer", async () => {
+  const unanswered = `const post = postMessage;
+    self.postMessage = (message) => {
+      if (message.state === "ask") return told.postMessage({ asked: true });
+      post(message);
+    };`;
+
+  const asking = await downloading([10 * K], { more: unanswered });
+  await tick(asking, 1);
+  await asking.waitForFunction(() => window.told.some((m) => m.asked));
+  await press(asking, "Stop trying");
+  await stopped(asking, keptText("10 KB", "100 KB"), 1);
+
+  const requesting = await downloading([10 * K, "hang"]);
+  await tick(requesting, 1);
+  await requesting.waitForFunction(() => window.told.filter((m) => "request" in m).length === 2);
+  await stop(requesting);
+  await stopped(requesting, keptText("10 KB", "100 KB"), 2);
+
+  const transferring = await downloading([10 * K, { stall: 10 * K }]);
+  await tick(transferring, 1);
+  await hasBytes(transferring, 20 * K);
+  await stop(transferring);
+  await stopped(transferring, keptText("20 KB", "100 KB"), 2);
+});
+
+test("a stop that comes once every byte is there does not stop the completion", async () => {
+  const page = await downloading([100 * K], {
+    more: `const read = ReadableStreamDefaultReader.prototype.read;
+      ReadableStreamDefaultReader.prototype.read = async function () {
+        const chunk = await read.call(this);
+        if (chunk.done) {
+          told.postMessage({ done: true });
+          await new Promise((go) => addEventListener("message", ({ data }) => data.stop && go()));
+        }
+        return chunk;
+      };`,
+  });
+  await page.waitForFunction(() => window.told.some((m) => m.done));
+
+  await stop(page);
+
+  await says(page, ENTRY, COMPLETE);
+  assert.deepEqual(await page.evaluate(() => window.ended), ["complete"]);
+});
+
+test("automatic attempts are announced once each, then where they stop", async () => {
+  const page = await found("made up file");
+  await scripted(page, [10 * K, 0, 0, 100 * K]);
+  await page.evaluate(() => {
+    window.said = [];
+    const status = document.querySelector("#downloads-status");
+    new MutationObserver(() => window.said.push(status.textContent)).observe(status, { childList: true });
+  });
+  await press(page, "Download");
+
+  for (let n = 1; n <= 3; n += 1) await tick(page, n);
+  await says(page, ENTRY, COMPLETE);
+
+  const said = await page.evaluate(() => window.said);
+  const prefix = "Made-up.File.tar: ";
+  assert.match(said[3].replace(prefix, ""), willResumeText("10 KB", "100 KB", 1));
+  assert.deepEqual(
+    said.toSpliced(3, 1),
+    ["Checking the room in the browser.", WAITING, RUNNING, RUNNING, COMPLETE].map((text) => prefix + text),
+  );
+});
+
+test("three cuts resume by themselves, and the file has the bytes of the bot", async () => {
+  const page = await found("made up thrice");
+  await inWorker(page, CLOCK);
+  await listen(page);
+  const content = bytes(4 * MIB);
+  let connected = offer("ThriceBot", FILES.ThriceBot, content.length);
+  await press(page, "Download");
+  let socket = await connected;
+  for (let cuts = 1; cuts <= 3; cuts += 1) {
+    socket.write(content.subarray((cuts - 1) * MIB, cuts * MIB));
+    await hasBytes(page, cuts * MIB);
+    socket.destroy();
+    await willResume(page, `${cuts} MB`, "4 MB", 1);
+    connected = offer("ThriceBot", FILES.ThriceBot, content.length);
+    await tick(page, cuts);
+    socket = await connected;
+    assert.equal(socket.position, cuts * MIB);
+  }
+  socket.end(content.subarray(3 * MIB));
+
+  await says(page, ENTRY, COMPLETE);
+  assert.equal(sha256((await saved(page)).data), sha256(content));
+  assert.deepEqual(await waits(page), [35, 35, 35]);
 });

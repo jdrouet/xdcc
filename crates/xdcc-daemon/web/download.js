@@ -7,8 +7,20 @@ const FLUSH = 4 * 1024 * 1024;
 const REWIND = 8 * 1024 * 1024;
 // The codes of this worker, which an answer must not pass for.
 const OWN = ["401", "unreachable", "no_size", "cut", "full", "write", "no_room", "no_exact_room", "no_rest_room", "not_rest"];
+// Before each automatic attempt, by the attempts in a row that added nothing.
+const WAITS = [35_000, 60_000, 120_000, 240_000, 300_000];
+const MOST_ATTEMPTS = 50;
+// Answered with 502 to 504 for a cause that stays.
+const LASTING = ["no_such_pack", "offer_refused", "address_refused", "not_resumed"];
 // What follows the identifier in the names of a download, the data first. Version 0.4.0 used "" and ".json".
 const SUFFIXES = ["", ".data", ".json", ".done", ".part", ".other"];
+
+// What can go away by itself. A proxy answers 502 to 504 while the daemon restarts.
+const passing = ({ code, status }) =>
+  ["cut", "unreachable", "bot_busy"].includes(code) || (status >= 502 && status <= 504 && !LASTING.includes(code));
+
+// Gets the messages of the page that follow the job.
+let listener = () => {};
 
 function fileName(response, number) {
   const header = response.headers.get("Content-Disposition") ?? "";
@@ -96,6 +108,40 @@ async function download({ id, mode, token, pack, announced, reserved }, director
   // Marked as another file: never resumed.
   let other = false;
   let handle = null;
+  // Starting again takes any file, then resumes it like any other.
+  let restarting = mode === "again";
+  // A transfer started, so that a failure can be tried again without the user.
+  let accepted = false;
+  // The largest the file has been.
+  let best = 0;
+  let stopped = false;
+  let controller = null;
+  // Ends the wait for the timer or for the token.
+  let expect = () => {};
+  listener = (message) => {
+    if (!message.stop) return expect(message);
+    stopped = true;
+    controller?.abort();
+    expect(null);
+  };
+
+  const pause = (delay) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(resolve, delay);
+      expect = (message) => {
+        if (message !== null) return;
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  // Resolves to the token and the reserved room of now, or to null on a stop.
+  const ask = (n) =>
+    new Promise((resolve) => {
+      expect = (message) => {
+        if (message === null || message.n === n) resolve(message);
+      };
+      postMessage({ state: "ask", n });
+    });
 
   const close = () => {
     handle?.close();
@@ -125,22 +171,24 @@ async function download({ id, mode, token, pack, announced, reserved }, director
 
   // One request, and its bytes into the data file. Resolves to null once the file is whole, else to the failure.
   const attempt = async (position) => {
-    const controller = new AbortController();
+    controller = new AbortController();
     const wait = (promise) => {
       const timer = setTimeout(() => controller.abort(), STALL);
       return promise.finally(() => clearTimeout(timer));
     };
     try {
       const { network, bot, number } = record ?? pack;
-      // What the answer must be the rest of. Starting again takes any file.
-      const known = mode === "again" ? null : record;
+      // What the answer must be the rest of.
+      const known = restarting ? null : record;
       const parameters = new URLSearchParams({ network, bot, number, ...(known && { name: known.name, size: known.size }) });
       const headers = { Authorization: `Bearer ${token}` };
       if (position > 0) headers.Range = `bytes=${position}-`;
 
       let response;
       try {
-        response = await wait(fetch(`api/download?${parameters}`, { headers, signal: controller.signal }));
+        // The HTTP cache of the browser must neither serve nor keep a part of a file.
+        const options = { headers, cache: "no-store", signal: controller.signal };
+        response = await wait(fetch(`api/download?${parameters}`, options));
       } catch {
         return { code: "unreachable" };
       }
@@ -148,7 +196,7 @@ async function download({ id, mode, token, pack, announced, reserved }, director
         const body = await wait(response.json()).catch(() => null);
         const theirs = OWN.includes(body?.error) ? undefined : body?.error;
         const code = response.status === 401 ? "401" : theirs;
-        return { code, message: body?.message, max: body?.max };
+        return { code, status: response.status, message: body?.message, max: body?.max };
       }
       const length = response.headers.get("Content-Length") ?? "";
       const sent = Number(length);
@@ -183,6 +231,8 @@ async function download({ id, mode, token, pack, announced, reserved }, director
         handle.flush();
         close();
         stored = 0;
+        best = 0;
+        restarting = false;
         // Before the first byte, so that whatever arrives can be resumed.
         await writeRecord(".part", next);
         record = next;
@@ -192,6 +242,7 @@ async function download({ id, mode, token, pack, announced, reserved }, director
       handle = await (await directory.getFileHandle(`${id}.data`)).createSyncAccessHandle();
       handle.truncate(position);
       stored = position;
+      accepted = true;
       postMessage({ state: "running", record, written: stored });
 
       const reader = response.body.getReader();
@@ -234,12 +285,53 @@ async function download({ id, mode, token, pack, announced, reserved }, director
     return { state: "complete", record, data: `${id}.data` };
   };
 
+  // Requests until the file is whole, waiting between the attempts.
+  const transfer = async (position) => {
+    let failures = 0;
+    let attempts = 0;
+    for (;;) {
+      if (stopped) return fail({ code: "stopped" });
+      postMessage({ state: "waiting", again: attempts > 0 });
+      const failure = await attempt(position);
+      stored = handle?.getSize() ?? stored;
+      close();
+      // Once every byte is flushed, a stop comes too late.
+      if (failure === null) return complete();
+      if (stopped) return fail({ code: "stopped" });
+      if (failure.code === "other_file" && record !== null) {
+        // Without the mark, the daemon refuses again after a reload.
+        await directory.getFileHandle(`${id}.other`, { create: true }).catch(() => {});
+        other = true;
+      }
+      if (attempts > 0) failures = stored > best ? 0 : failures + 1;
+      best = Math.max(best, stored);
+      if (!accepted || !passing(failure)) return fail(failure);
+      if (failures === WAITS.length) return fail({ ...failure, spent: "failures" });
+      if (attempts === MOST_ATTEMPTS) return fail({ ...failure, spent: "attempts" });
+
+      postMessage({ state: "retry", record, stored, attempt: failures + 1, at: Date.now() + WAITS[failures] });
+      await pause(WAITS[failures]);
+      if (stopped) return fail({ code: "stopped" });
+      const answer = await ask(attempts + 1);
+      if (stopped) return fail({ code: "stopped" });
+      if (answer.token === null) return fail({ code: "no_token" });
+      const missing = record.size - stored;
+      const free = await freeRoom(answer.reserved);
+      if (missing > free) return fail({ code: "no_rest_room", size: missing, free });
+      token = answer.token;
+      attempts += 1;
+      // What was flushed is there: no going back.
+      position = stored;
+    }
+  };
+
   try {
     let position = 0;
     if (mode !== "new") {
       const found = await classify(directory, id);
       if (found.state !== "interrupted" || (mode === "resume" && found.other)) return found;
       ({ record, stored, other } = found);
+      best = stored;
       // Starting again has no size to check before the answer.
       if (mode === "resume") {
         position = Math.max(stored - REWIND, 0);
@@ -253,17 +345,8 @@ async function download({ id, mode, token, pack, announced, reserved }, director
       if (announced > 0 && announced > free) return await fail({ code: "no_room", size: announced, free });
     }
     // A position equal to the size has nothing left to ask.
-    if (mode !== "resume" || position !== record.size) {
-      postMessage({ state: "waiting" });
-      const failure = await attempt(position);
-      if (failure?.code === "other_file" && mode === "resume") {
-        // Without the mark, the daemon refuses again after a reload.
-        await directory.getFileHandle(`${id}.other`, { create: true }).catch(() => {});
-        other = true;
-      }
-      if (failure !== null) return await fail(failure);
-    }
-    return await complete();
+    if (mode === "resume" && position === record.size) return await complete();
+    return await transfer(position);
   } catch (error) {
     return await fail({ code: error.name === "QuotaExceededError" ? "full" : "write" });
   } finally {
@@ -300,7 +383,7 @@ async function run(job) {
   }
 }
 
-onmessage = async ({ data }) => {
+async function start(data) {
   const { id, mode } = data;
   let last = await navigator.locks.request(id, { ifAvailable: true }, (lock) => lock && run(data));
   if (last === null) {
@@ -312,4 +395,6 @@ onmessage = async ({ data }) => {
     last = await navigator.locks.request(id, () => run({ id, mode: "list" }));
   }
   postMessage(last);
-};
+}
+
+onmessage = ({ data }) => (data.mode ? start(data) : listener(data));
