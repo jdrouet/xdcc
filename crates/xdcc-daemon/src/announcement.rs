@@ -7,6 +7,11 @@ use std::num::NonZeroU32;
 pub struct PackNumber(NonZeroU32);
 
 impl PackNumber {
+    /// `None` for 0, which no bot announces.
+    pub fn new(number: u32) -> Option<Self> {
+        NonZeroU32::new(number).map(Self)
+    }
+
     pub fn get(self) -> u32 {
         self.0.get()
     }

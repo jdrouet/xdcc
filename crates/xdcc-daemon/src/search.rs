@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rusqlite::{Connection, OpenFlags, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Serialize, Serializer};
 
+use crate::announcement::PackNumber;
 use crate::index::{self, IndexError};
 
 /// In characters.
@@ -140,6 +141,25 @@ impl Reader {
             Ok(database) => Ok(Self { database }),
             Err(source) => Err(IndexError::Database { path, source }),
         }
+    }
+
+    /// The pack a bot announced under this number, with the name written as it last was.
+    pub fn pack(
+        &self,
+        network: &str,
+        bot: &str,
+        number: PackNumber,
+    ) -> rusqlite::Result<Option<FoundPack>> {
+        // A change of case mapping can leave two rows: the latest wins.
+        let mut statement = self.database.prepare(
+            "SELECT network, bot_key, number, bot, file_name, approximate_size, last_seen
+             FROM packs
+             WHERE network = ?1 AND bot = ?2 AND number = ?3
+             ORDER BY last_seen DESC
+             LIMIT 1",
+        )?;
+        let pack = statement.query_row(params![network, bot, number.get()], FoundPack::read);
+        pack.optional()
     }
 
     /// The packs after the cursor. Fails as interrupted once `cancelled` returns true.

@@ -6,7 +6,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rusqlite::ErrorCode;
-use xdcc_daemon::announcement::Announcement;
+use xdcc_daemon::announcement::{Announcement, PackNumber};
 use xdcc_daemon::index::{Index, IndexError, Pack};
 use xdcc_daemon::search::{Cursor, FoundPack, InvalidCursor, Page, Query, QueryError, Reader};
 
@@ -313,4 +313,68 @@ fn opens_only_an_existing_database() {
         Reader::open(Path::new("")),
         Err(IndexError::Path { .. })
     ));
+}
+
+fn find(path: &Path, network: &str, bot: &str, number: u32) -> Option<FoundPack> {
+    let number = PackNumber::new(number).unwrap();
+    let reader = Reader::open(path).unwrap();
+    reader.pack(network, bot, number).unwrap()
+}
+
+#[test]
+fn finds_one_pack_by_network_bot_and_number() {
+    let packs = [
+        pack("made-up", "PackBot", 1, "one.mkv"),
+        pack("made-up", "PackBot", 2, "two.mkv"),
+        pack("other", "PackBot", 1, "elsewhere.mkv"),
+        pack("made-up", "OtherBot", 1, "another.mkv"),
+    ];
+    let (path, _index) = index("one-pack", &packs);
+
+    let found = find(&path, "made-up", "PackBot", 1).unwrap();
+
+    assert_eq!(found.file_name, "one.mkv");
+    assert_eq!((found.bot.as_str(), found.number), ("PackBot", 1));
+    assert_eq!((found.approximate_size, found.last_seen), (1024, 100));
+    for (network, bot, number) in [
+        ("missing", "PackBot", 1),
+        ("made-up", "MissingBot", 1),
+        // The name as last written, not its folded key.
+        ("made-up", "packbot", 1),
+        ("made-up", "PackBot", 3),
+    ] {
+        assert_eq!(find(&path, network, bot, number), None, "{network} {bot}");
+    }
+    assert_eq!(PackNumber::new(0), None);
+}
+
+#[test]
+fn finds_the_latest_of_two_rows_of_a_bot() {
+    // The same name folded with two case mappings.
+    let mut old = pack("made-up", "Bot[1]", 1, "old.mkv");
+    old.bot_key = "bot[1]".to_owned();
+    let mut new = pack("made-up", "Bot[1]", 1, "new.mkv");
+    new.bot_key = "bot{1}".to_owned();
+    new.last_seen = UNIX_EPOCH + Duration::from_secs(200);
+
+    for (test, packs) in [
+        ("two-rows", [old.clone(), new.clone()]),
+        ("two-rows-reversed", [new, old]),
+    ] {
+        let (path, _index) = index(test, &packs);
+
+        let found = find(&path, "made-up", "Bot[1]", 1).unwrap();
+
+        assert_eq!(found.file_name, "new.mkv");
+    }
+}
+
+#[test]
+fn takes_quotes_in_names_as_text() {
+    let bot = "Bot'\"--";
+    let name = "it's \"made\" up.mkv";
+    let (path, _index) = index("quotes", &[pack("o'net", bot, 1, name)]);
+
+    assert_eq!(find(&path, "o'net", bot, 1).unwrap().file_name, name);
+    assert_eq!(find(&path, "o'net", "' OR 1=1 --", 1), None);
 }
