@@ -40,6 +40,26 @@ const isRecord = (record) =>
   ["name", "network", "bot"].every((key) => typeof record?.[key] === "string" && record[key] !== "") &&
   ["size", "number", "started"].every((key) => Number.isSafeInteger(record[key]) && record[key] >= 0);
 
+// Null when there is no such file. Any other failure is thrown, and nothing is deleted.
+async function storedFile(directory, name) {
+  try {
+    return await (await directory.getFileHandle(name)).getFile();
+  } catch (error) {
+    if (error.name === "NotFoundError") return null;
+    throw error;
+  }
+}
+
+async function readRecord(directory, name) {
+  const text = await (await storedFile(directory, name))?.text();
+  try {
+    const record = JSON.parse(text);
+    return isRecord(record) ? record : null;
+  } catch {
+    return null;
+  }
+}
+
 async function remove(directory, id, suffixes) {
   for (const suffix of suffixes) {
     await directory.removeEntry(id + suffix).catch((error) => {
@@ -50,36 +70,18 @@ async function remove(directory, id, suffixes) {
 
 // What is stored of a download, under its lock. Deletes what can be neither saved nor resumed.
 async function classify(directory, id) {
-  // Null when there is no such file. Any other failure is thrown, and nothing is deleted.
-  const read = async (suffix) => {
-    try {
-      return await (await directory.getFileHandle(id + suffix)).getFile();
-    } catch (error) {
-      if (error.name === "NotFoundError") return null;
-      throw error;
-    }
-  };
-  const readRecord = async (suffix) => {
-    const text = await (await read(suffix))?.text();
-    try {
-      const record = JSON.parse(text);
-      return isRecord(record) ? record : null;
-    } catch {
-      return null;
-    }
-  };
-  const data = await read(".data");
-  const done = await readRecord(".done");
+  const data = await storedFile(directory, `${id}.data`);
+  const done = await readRecord(directory, `${id}.done`);
   if (done !== null && data?.size === done.size) {
     await remove(directory, id, [".part", ".other"]).catch(() => {});
     return { state: "complete", record: done, data: `${id}.data` };
   }
-  const part = await readRecord(".part");
+  const part = await readRecord(directory, `${id}.part`);
   if (part !== null && data !== null && data.size <= part.size) {
-    return { state: "interrupted", record: part, stored: data.size, other: (await read(".other")) !== null };
+    return { state: "interrupted", record: part, stored: data.size, other: (await storedFile(directory, `${id}.other`)) !== null };
   }
-  const old = await read("");
-  const record = await readRecord(".json");
+  const old = await storedFile(directory, id);
+  const record = await readRecord(directory, `${id}.json`);
   if (record !== null && old?.size === record.size) return { state: "complete", record, data: id };
   await remove(directory, id, SUFFIXES).catch(() => {});
   return { state: "absent", had: data !== null || old !== null };
@@ -241,10 +243,24 @@ async function download({ id, mode, token, pack, announced, reserved }, director
   }
 }
 
+const downloads = async () =>
+  (await navigator.storage.getDirectory()).getDirectoryHandle("xdcc-downloads", { create: true });
+
+// What to show of a download that another tab has. Read without the lock, so nothing is changed.
+async function peek(id) {
+  try {
+    const directory = await downloads();
+    if ((await readRecord(directory, `${id}.done`)) !== null) return null;
+    const record = await readRecord(directory, `${id}.part`);
+    return record && { state: "elsewhere", record };
+  } catch {
+    return null;
+  }
+}
+
 async function run(job) {
   try {
-    const root = await navigator.storage.getDirectory();
-    const directory = await root.getDirectoryHandle("xdcc-downloads", { create: true });
+    const directory = await downloads();
     if (job.mode === "new" || job.mode === "resume") return await download(job, directory);
     const found = await classify(directory, job.id);
     // A partial file that another tab completed meanwhile is not deleted.
@@ -257,9 +273,15 @@ async function run(job) {
 }
 
 onmessage = async ({ data }) => {
-  // Only the listing waits for another tab.
-  const options = { ifAvailable: data.mode !== "list" };
-  postMessage(
-    await navigator.locks.request(data.id, options, (lock) => (lock === null ? { state: "elsewhere" } : run(data))),
-  );
+  const { id, mode } = data;
+  let last = await navigator.locks.request(id, { ifAvailable: true }, (lock) => lock && run(data));
+  if (last === null) {
+    // A complete file has nothing to wait for.
+    if (mode === "remove" && !data.partial) return postMessage({ state: "busy" });
+    const elsewhere = mode === "list" ? await peek(id) : { state: "elsewhere" };
+    if (elsewhere !== null) postMessage(elsewhere);
+    // Whatever was asked, only say what the other tab left.
+    last = await navigator.locks.request(id, () => run({ id, mode: "list" }));
+  }
+  postMessage(last);
 };

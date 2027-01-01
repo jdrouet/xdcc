@@ -146,6 +146,7 @@ In a result, the button comes before the state, so it doesn't move when the text
 | Nothing stored | No "Downloads" section, no button in the header |
 | Stored files | The section, one "Complete" entry per file, in both views |
 | Interrupted downloads | The section, one "Interrupted" entry per partial file, in both views |
+| A stored download cannot be listed, as its worker does not start | Section with the note "Some stored downloads could not be listed. Reload the page." Nothing is deleted |
 | Partial files without a readable record deleted | Section with the note "Incomplete downloads that cannot be resumed were deleted." These come from an earlier version of the page, or from a crash before the first bytes |
 | Last entry removed or dismissed | The section stays until the page is reloaded, with the note "No downloads in this browser." |
 | Not a secure context | Notice: "Downloads need HTTPS. This page was opened without it, so it can only search. Open it with HTTPS or through an SSH tunnel: see "From another machine" in the README." |

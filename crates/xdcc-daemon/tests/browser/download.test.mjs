@@ -35,6 +35,7 @@ const FILES = {
   ResumeBot: "made up résumé.bin",
   TwiceBot: "made up twice é.bin",
   ClosedBot: "made up closed.bin",
+  GoneTabBot: "made up gone tab.bin",
 };
 
 start({
@@ -126,7 +127,8 @@ const NOT_REST =
   "The answer is not the rest of this file. If the daemon is behind a proxy, make it pass the Range header on.";
 const NO_TOKEN = "Resuming needs the token. Enter it, then try again.";
 const REFUSED_TOKEN = "The daemon no longer accepts this token. Enter it again, then try again.";
-const ELSEWHERE = "Another tab of this browser is downloading this file, or is about to.";
+const ELSEWHERE =
+  "Another tab of this browser is downloading this file, or is about to. This entry changes when that tab stops.";
 const REMOVAL_FAILED = "The browser could not remove this file. Another tab may be using it. Try again.";
 const UNREACHABLE = "Cannot reach the daemon, or it stopped before answering. Check your connection and try again.";
 const UNKNOWN = "The daemon could not start the download. Try again. If it continues, check the logs of the daemon.";
@@ -599,8 +601,9 @@ test("a second tab does not break a download, and lists the file once it is comp
 
   const other = await page.context().newPage();
   await other.goto(base);
-  // It waits for the lock of the download.
-  await other.waitForFunction(async () => (await navigator.locks.query()).pending.length === 1);
+  await says(other, ENTRY, ELSEWHERE);
+  assert.equal(await other.locator("#entries button:visible").count(), 0);
+  assert.equal(await warns(other), false);
   socket.end(content.subarray(MIB / 2));
 
   await says(page, ENTRY, COMPLETE);
@@ -1663,21 +1666,121 @@ test("removing a partial file asks first, then leaves no data and no record", as
   assert.deepEqual(await files(page), {});
 });
 
-test("what another tab holds is neither resumed nor removed", async () => {
-  const page = await interrupted();
-  await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: Buffer.alloc(2048) }));
-  await lock(page, id(1));
+test("the download of a closed tab becomes interrupted in the other one", async () => {
+  const page = await found("made up gone tab");
+  const connected = offer("GoneTabBot", FILES.GoneTabBot, MIB);
+  await press(page, "Download");
+  (await connected).write(bytes(MIB / 2));
+  await hasBytes(page, MIB / 2);
+  const other = await page.context().newPage();
+  await other.goto(base);
+  await says(other, ENTRY, ELSEWHERE);
 
-  await press(page, "Resume");
-  await says(page, ENTRY, ELSEWHERE);
-  await confirmRemoval(page);
-  await says(page, ENTRY, REMOVAL_FAILED);
-  assert.deepEqual(downloadRequests(page), []);
-  assert.deepEqual(await files(page), ofPartial(1024, 2048));
+  await page.close();
+
+  await says(other, ENTRY, keptText("512 KB", "1 MB"));
+  await control(other, "Resume").waitFor();
+});
+
+/** Two tabs on the same partial file. */
+async function twoTabs() {
+  const first = await interrupted();
+  const second = await first.context().newPage();
+  await second.goto(base);
+  // The token is of a tab.
+  await enter(second, TOKEN);
+  await says(second, ENTRY, KEPT);
+  return [first, second];
+}
+
+test("what another tab resumes is neither resumed nor removed here", async () => {
+  for (const removing of [false, true]) {
+    const [first, second] = await twoTabs();
+    let take;
+    const held = new Promise((caught) => (take = caught));
+    await first.route("**/api/download*", take);
+    // The dialog was open before the other tab started.
+    if (removing) await press(second, "Remove from browser");
+    await press(first, "Resume");
+    const route = await bounded(held, "the request of the first tab");
+
+    await press(second, removing ? "Remove" : "Resume");
+
+    await says(second, ENTRY, ELSEWHERE);
+    assert.equal(await second.locator("#entries button:visible").count(), 0);
+    // The requests of both tabs are counted together.
+    assert.equal(downloadRequests(first).length, 1);
+    assert.deepEqual(await files(second), ofPartial(1024, 2048));
+    await route.fulfill({ status: 200, body: Buffer.alloc(2048) });
+    await says(first, ENTRY, COMPLETE);
+    await says(second, ENTRY, COMPLETE);
+    await first.context().close();
+  }
+});
+
+test("what the other tab left is shown, and nothing is resumed by itself", async () => {
+  const completed = async (page) =>
+    page.evaluate(async ([name, text]) => {
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle("xdcc-downloads");
+      for (const [extension, content] of [["data", new Uint8Array(2048)], ["done", text]]) {
+        const writable = await (await directory.getFileHandle(`${name}.${extension}`, { create: true })).createWritable();
+        await writable.write(content);
+        await writable.close();
+      }
+    }, [id(1), record(2048)]);
+  const removed = (page) =>
+    page.evaluate(async (name) => {
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle("xdcc-downloads");
+      for (const extension of ["data", "part"]) await directory.removeEntry(`${name}.${extension}`);
+    }, id(1));
+  for (const [change, text] of [
+    [completed, COMPLETE],
+    [removed, GONE],
+    [() => {}, KEPT],
+  ]) {
+    const page = await interrupted();
+    await lock(page, id(1));
+    await press(page, "Resume");
+    await says(page, ENTRY, ELSEWHERE);
+
+    await change(page);
+    await page.evaluate(() => window.release());
+
+    await says(page, ENTRY, text);
+    await says(page, "#downloads-status", `part.bin: ${text}`);
+    assert.deepEqual(downloadRequests(page), []);
+  }
+});
+
+test("a held file without a partial record is listed once it is free", async () => {
+  const page = await seeded([
+    [`${id(1)}.data`, 2048],
+    [`${id(2)}.data`, 2048], [`${id(2)}.done`, record(2048)],
+  ]);
+  await lock(page, id(1));
+  const other = await page.context().newPage();
+  await other.goto(base);
+  await says(other, ENTRY, COMPLETE);
+  await other.waitForFunction(() => navigator.locks.query().then(({ pending }) => pending.length === 1));
+  assert.equal(await other.locator("#entries li").count(), 1);
 
   await page.evaluate(() => window.release());
-  await press(page, "Resume");
-  await says(page, ENTRY, COMPLETE);
+
+  await says(other, "#downloads-note", INCOMPLETE);
+  assert.equal(await other.locator("#entries li").count(), 1);
+});
+
+test("a worker that does not load while listing is said", async () => {
+  const page = await seeded([[`${id(1)}.data`, 3], [`${id(1)}.part`, record(6)]]);
+  await page.route("**/download.js", (route) => route.abort());
+
+  await page.goto(base);
+
+  await says(page, "#downloads-note", "Some stored downloads could not be listed. Reload the page.");
+  assert.equal(await page.locator("#downloads").isVisible(), true);
+  assert.deepEqual(Object.keys(await files(page)).sort(), [`${id(1)}.data`, `${id(1)}.part`]);
 });
 
 test("a partial file that changed since it was listed is read again", async () => {

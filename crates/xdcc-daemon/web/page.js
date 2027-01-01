@@ -52,6 +52,8 @@ const STATES = {
   asking: "Asking the bot to continue the file. The answer can take 2 minutes. Keep this page open.",
   running:
     "Downloading. Keep this page open: closing it stops the download. You can then resume it, if the bot can continue a file.",
+  elsewhere:
+    "Another tab of this browser is downloading this file, or is about to. This entry changes when that tab stops.",
   complete:
     "Complete. Save it to keep it: the browser may delete its copy. Saving needs the same room again on your disk.",
   asked:
@@ -372,7 +374,7 @@ function work(job, receive) {
     receive({ state: "crashed" });
   };
   worker.onmessage = ({ data }) => {
-    if (!["waiting", "running", "progress"].includes(data.state)) worker.terminate();
+    if (!["waiting", "running", "progress", "elsewhere"].includes(data.state)) worker.terminate();
     receive(data);
   };
   worker.postMessage(job);
@@ -380,17 +382,29 @@ function work(job, receive) {
 
 const REMOVAL_FAILED = "The browser could not remove this file. Another tab may be using it. Try again.";
 
+// What a worker found in the storage, or that another tab has it.
+function found(download, data) {
+  if (data.state === "complete") {
+    finish(download, data);
+  } else if (data.state === "interrupted") {
+    describe(download, data.record);
+    download.written = data.stored;
+    download.other = data.other;
+    interrupt(download);
+  } else {
+    paint(download, data.state === "absent" ? "gone" : "elsewhere");
+  }
+}
+
 function removeStored(download) {
   work({ mode: "remove", id: download.id, partial: download.state === "interrupted" }, (data) => {
     if (data.state === "removed") {
       forgetDownload(download);
-    } else if (data.state === "absent") {
-      paint(download, "gone");
-    } else if (data.state === "complete") {
-      finish(download, data);
+    } else if (["complete", "interrupted", "absent", "elsewhere"].includes(data.state)) {
+      found(download, data);
     } else {
       download.reason = true;
-      paint(download, download.state, REMOVAL_FAILED);
+      paint(download, download.state === "elsewhere" ? "interrupted" : download.state, REMOVAL_FAILED);
     }
   });
 }
@@ -472,19 +486,13 @@ function follow(download, job) {
       download.written = data.written;
       describe(download, data.record);
       paint(download, "running");
-    } else if (data.state === "complete") {
-      finish(download, data);
-    } else if (data.state === "interrupted") {
+    } else if (data.state === "interrupted" && "code" in data) {
       describe(download, data.record);
       download.written = data.stored;
       download.other = data.other;
-      // Nothing failed when the files were only read again.
-      interrupt(download, "other" in data ? undefined : data);
-    } else if (data.state === "absent") {
-      paint(download, "gone");
-    } else if (data.state === "elsewhere") {
-      download.reason = true;
-      paint(download, "interrupted", "Another tab of this browser is downloading this file, or is about to.");
+      interrupt(download, data);
+    } else if (["complete", "interrupted", "absent", "elsewhere"].includes(data.state)) {
+      found(download, data);
     } else {
       const failure = { code: data.state === "unreadable" ? "write" : data.code ?? "unreachable" };
       if (data.state === "failed") {
@@ -534,26 +542,36 @@ function resume(download) {
   follow(download, job);
 }
 
-function showStored(id, found) {
-  const { name, size: bytes, network, bot, number, started } = found.record;
-  const partial = found.state === "interrupted";
-  const download = { id, name, started, result: {}, data: found.data, other: found.other, written: found.stored };
+function showStored(id, { state, record, data, other, stored }) {
+  const { name, size: bytes, network, bot, number, started } = record;
+  const download = { id, name, started, result: {}, data, other, written: stored };
   // As if already shown: a file listed on opening is no change to announce.
-  download.state = found.state;
-  download.text = partial ? keptText({ ...download, size: bytes }) : STATES.complete;
+  download.state = state;
+  download.text = state === "interrupted" ? keptText({ ...download, size: bytes }) : STATES[state];
   addEntry({ file_name: name, approximate_size: bytes, network, bot, number }, download);
   showExactSize(download, bytes);
-  paint(download, download.state, download.text);
+  paint(download, state, download.text);
+  return download;
 }
 
-// Lists a stored download. Its worker waits for a tab that is still writing it.
+function listNote(text) {
+  downloadsNote.textContent = text;
+  downloadsSection.hidden = false;
+}
+
+// Lists a stored download. While another tab has it, its worker says so and waits.
 function listStored(id) {
+  let download = null;
   work({ mode: "list", id }, (data) => {
-    if (data.state === "complete" || data.state === "interrupted") {
-      showStored(id, data);
+    if (download !== null) {
+      // A worker that stops leaves the entry as it is.
+      if (data.state === "complete" || data.state === "interrupted" || data.state === "absent") found(download, data);
+    } else if (["complete", "interrupted", "elsewhere"].includes(data.state)) {
+      download = showStored(id, data);
+    } else if (data.state === "crashed") {
+      listNote("Some stored downloads could not be listed. Reload the page.");
     } else if (data.had) {
-      downloadsNote.textContent = "Incomplete downloads that cannot be resumed were deleted.";
-      downloadsSection.hidden = false;
+      listNote("Incomplete downloads that cannot be resumed were deleted.");
     }
   });
 }
