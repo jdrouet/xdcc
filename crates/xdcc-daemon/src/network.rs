@@ -40,7 +40,7 @@ const NICKNAME_FALLBACKS: u8 = 9;
 pub async fn stay_connected<S, F, Fut>(
     network: Network,
     packs: mpsc::Sender<Pack>,
-    mut requests: Inbox,
+    mut inbox: Inbox,
     connect: F,
     mut stop: watch::Receiver<bool>,
 ) where
@@ -49,6 +49,7 @@ pub async fn stay_connected<S, F, Fut>(
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut backoff = Backoff::new(RECONNECT_FIRST, RECONNECT_MAX);
+    let mut requests = Requests::new(&network);
     loop {
         let mut registered = None;
         // `connect` is called here: borrowing it across the session would require `Sync`.
@@ -57,12 +58,14 @@ pub async fn stay_connected<S, F, Fut>(
             &network,
             &packs,
             &mut requests,
+            &mut inbox,
             connecting,
             &mut stop,
             &mut registered,
         )
         .await;
         let Err(error) = ended else { return };
+        requests.disconnected();
         if registered.is_some_and(|since: Instant| since.elapsed() >= STABLE_AFTER) {
             backoff.reset();
         }
@@ -77,7 +80,7 @@ pub async fn stay_connected<S, F, Fut>(
         tokio::select! {
             () = stopped(&mut stop) => return,
             () = sleep(delay) => {}
-            never = requests.refuse() => match never {},
+            never = requests.offline(&mut inbox) => match never {},
         }
     }
 }
@@ -113,7 +116,8 @@ impl Backoff {
 async fn session<S>(
     network: &Network,
     packs: &mpsc::Sender<Pack>,
-    requests: &mut Inbox,
+    requests: &mut Requests<'_>,
+    inbox: &mut Inbox,
     connecting: impl Future<Output = io::Result<S>>,
     stop: &mut watch::Receiver<bool>,
     registered: &mut Option<Instant>,
@@ -127,7 +131,7 @@ where
         stream = timeout(CONNECT_LIMIT, connecting) => {
             stream.map_err(|_| timed_out("connection timed out"))??
         }
-        never = requests.refuse() => match never {},
+        never = requests.offline(inbox) => match never {},
     };
     let (reader, writer) = tokio::io::split(stream);
     let mut session = Session {
@@ -138,7 +142,7 @@ where
         writer,
         nickname: network.nickname.clone(),
     };
-    session.run(stop, registered, requests).await
+    session.run(stop, registered, requests, inbox).await
 }
 
 // Not inlined: the guard `wait_for` returns would make the session future not `Send`.
@@ -163,6 +167,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         &mut self,
         stop: &mut watch::Receiver<bool>,
         registered: &mut Option<Instant>,
+        requests: &mut Requests<'_>,
         inbox: &mut Inbox,
     ) -> io::Result<()> {
         self.register().await?;
@@ -176,7 +181,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         let mut pace = Pace {
             until: Instant::now(),
         };
-        let mut requests = Requests::new(self.network);
         loop {
             let allowed = pace.allowed();
             let wake = channels
@@ -217,14 +221,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                 }
                 () = sleep_until(wake.unwrap_or(deadline)), if registered.is_some() && login.is_none() && wake.is_some() => {
                     requests.expire(Instant::now());
-                    self.ask_due(&mut requests, &mut pace).await?;
+                    self.ask_due(requests, &mut pace).await?;
                     self.join_due(&mut channels, &mut pace).await?;
                 }
                 command = inbox.next() => {
                     let ready = registered.is_some() && login.is_none();
                     requests.command(command, ready, self.casemapping);
                     if ready {
-                        self.ask_due(&mut requests, &mut pace).await?;
+                        self.ask_due(requests, &mut pace).await?;
                     }
                 }
                 line = self.lines.next() => {
@@ -281,7 +285,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                             self.follow(&message, &mut channels);
                             requests.handle(&message, &self.nickname, self.casemapping);
                             if registered.is_some() && login.is_none() {
-                                self.ask_due(&mut requests, &mut pace).await?;
+                                self.ask_due(requests, &mut pace).await?;
                             }
                         }
                     }

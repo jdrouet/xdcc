@@ -302,7 +302,7 @@ async fn ends_on_a_server_error_without_logging_secrets() {
 }
 
 /// Registers on a connection and joins its only channel.
-async fn join(server: &mut FakeServer<DuplexStream>) {
+pub(crate) async fn join(server: &mut FakeServer<DuplexStream>) {
     register(server).await;
     server.welcome("finder").await;
     server.expect("JOIN #one").await;

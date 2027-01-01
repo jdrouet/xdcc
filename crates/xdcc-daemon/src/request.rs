@@ -139,15 +139,6 @@ impl Inbox {
             None => future::pending().await,
         }
     }
-
-    /// Answers that the network is down, for as long as it is polled.
-    pub(crate) async fn refuse(&mut self) -> Infallible {
-        loop {
-            if let Command::Ask { answer, .. } = self.next().await {
-                let _ = answer.send(Err(RequestError::NetworkDown));
-            }
-        }
-    }
 }
 
 struct Pending {
@@ -173,7 +164,7 @@ struct Slot {
     state: State,
 }
 
-/// The requests of one session: dropping them answers that the network is down.
+/// The requests to one network. They outlive a session, as its transfers do.
 pub(crate) struct Requests<'a> {
     network: &'a Network,
     /// One per bot, the oldest first.
@@ -187,6 +178,24 @@ impl<'a> Requests<'a> {
             network,
             slots: Vec::new(),
             withdrawals: VecDeque::new(),
+        }
+    }
+
+    /// The connection is gone: only what still reserves a bot stays.
+    pub(crate) fn disconnected(&mut self) {
+        // Dropping the others answers that the network is down.
+        self.slots
+            .retain(|s| matches!(s.state, State::Offered | State::Withdrawn(_)));
+        self.withdrawals.clear();
+    }
+
+    /// Takes commands while there is no connection, for as long as it is polled.
+    pub(crate) async fn offline(&mut self, inbox: &mut Inbox) -> Infallible {
+        loop {
+            let command = inbox.next().await;
+            self.command(command, false, CaseMapping::default());
+            // Nobody to tell.
+            self.withdrawals.clear();
         }
     }
 

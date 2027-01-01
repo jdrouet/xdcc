@@ -1,3 +1,4 @@
+use std::fs;
 use std::future;
 use std::io;
 use std::sync::Arc;
@@ -8,12 +9,16 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::Instant;
 use xdcc_daemon::announcement::{Announcement, PackNumber};
+use xdcc_daemon::config::Config;
 use xdcc_daemon::network::stay_connected;
 use xdcc_daemon::offer::{Offer, OfferError};
 use xdcc_daemon::request::{self, Request, RequestError, Requester};
 
 use crate::fake_server::FakeServer;
-use crate::network::{Connections, expect_after, listen, one_channel, pass, register, say, sync};
+use crate::network::{
+    Connections, expect_after, join, listen, one_channel, pass, register, say, sync,
+};
+use crate::temp_dir;
 
 const SEND: &str = "PRIVMSG PackBot :XDCC SEND #12";
 const REMOVE: &str = "PRIVMSG PackBot :XDCC REMOVE 12";
@@ -458,4 +463,112 @@ async fn the_network_is_down_while_connecting_and_once_stopped() {
     task.await.unwrap();
     let asked = spawn_ask(&requester, "PackBot");
     assert_eq!(error(asked).await, RequestError::NetworkDown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_transfer_keeps_its_bot_busy_after_a_reconnect() {
+    let mut daemon = joined("request-kept").await;
+    let asked = daemon.asked().await;
+    daemon.offer("PackBot", 7).await;
+    let (_, mut request) = offered(asked).await;
+    request.connected();
+
+    drop(daemon.server);
+    daemon.server = daemon.connections.accept().await;
+    join(&mut daemon.server).await;
+
+    let busy = daemon.ask("PackBot");
+    assert_eq!(error(busy).await, RequestError::BotBusy);
+    drop(request);
+    daemon.asked().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_dropped_while_offline_frees_its_bot() {
+    for connected in [true, false] {
+        let mut daemon = joined(&format!("request-offline-{connected}")).await;
+        let asked = daemon.asked().await;
+        daemon.offer("PackBot", 7).await;
+        let (_, mut request) = offered(asked).await;
+        if connected {
+            request.connected();
+        }
+
+        drop(daemon.server);
+        let down = spawn_ask(&daemon.connections.requester, "OtherBot");
+        assert_eq!(error(down).await, RequestError::NetworkDown);
+        drop(request);
+        daemon.server = daemon.connections.accept().await;
+        join(&mut daemon.server).await;
+
+        // Without a transfer, the bot stays reserved for a while.
+        if !connected {
+            let busy = daemon.ask("PackBot");
+            assert_eq!(error(busy).await, RequestError::BotBusy);
+            pass(&mut daemon.server, 30).await;
+        }
+        // Nothing of a withdrawal comes first.
+        daemon.asked().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_network_is_down_until_logged_in() {
+    let dir = temp_dir("request", "login");
+    let password = dir.join("password");
+    fs::write(&password, "sesame").unwrap();
+    let path = dir.join("xdcc.toml");
+    let config = format!(
+        "[networks.alpha]\nhost = \"irc.example\"\nnickname = \"finder\"\n\
+         [networks.alpha.account]\nname = \"finder\"\npassword_file = {password:?}\n\
+         [networks.alpha.account.nickserv]\naddress = \"NickServ@services.example.net\"\n\
+         prefix = \"NickServ!NickServ@services.example.net\"\n\
+         [[networks.alpha.channels]]\nname = \"#one\"\n"
+    );
+    fs::write(&path, config).unwrap();
+    let network = Config::load(&path).unwrap().networks.remove(0);
+    let (mut connections, _stop, _task) = listen(network, 64 * 1024);
+    let mut server = connections.accept().await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    server
+        .expect("PRIVMSG NickServ@services.example.net :IDENTIFY finder sesame")
+        .await;
+
+    let early = spawn_ask(&connections.requester, "PackBot");
+    assert_eq!(error(early).await, RequestError::NetworkDown);
+
+    server
+        .send(":NickServ!NickServ@services.example.net NOTICE finder :You are now identified")
+        .await;
+    server.expect("JOIN #one").await;
+    let _asked = spawn_ask(&connections.requester, "PackBot");
+    server.expect(SEND).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_on_a_request_still_waiting_for_its_turn() {
+    let mut daemon = joined("request-queued").await;
+    let mut ahead = Vec::new();
+    for bot in ["a", "b", "c"] {
+        ahead.push(daemon.ask(bot));
+        let line = format!("PRIVMSG {bot} :XDCC SEND #12");
+        daemon.server.expect(&line).await;
+    }
+    let queued = daemon.ask("PackBot");
+    yield_now().await;
+    sync(&mut daemon.server).await;
+
+    // At once, past both its turn and its time limit.
+    tokio::time::advance(Duration::from_secs(60)).await;
+
+    assert_eq!(error(queued).await, RequestError::Silent(None));
+    daemon.server.expect("PING alive").await;
+    for bot in ["a", "b", "c"] {
+        for text in ["REMOVE 12", "CANCEL"] {
+            let line = format!("PRIVMSG {bot} :XDCC {text}");
+            daemon.server.expect(&line).await;
+        }
+    }
+    sync(&mut daemon.server).await;
 }
