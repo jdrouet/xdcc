@@ -2,12 +2,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { TOKEN, asked, base, bounded, enter, expectDialog, json, offer, open, says, search, signedIn, start } from "./harness.mjs";
+import { TOKEN, asked, base, bounded, enter, expectDialog, focused, json, offer, open, says, search, signedIn, start } from "./harness.mjs";
 
 // A bot gives one file at a time, and stays reserved after a failure: one per download.
 const FILES = {
@@ -27,6 +27,8 @@ const FILES = {
   HoldBot: "made up hold.bin",
   LeaveBot: "made up leave.bin",
   StayBot: "made up stay.bin",
+  KeysBot: "made up keys.bin",
+  ShotBot: "made up shot.bin",
 };
 
 start({
@@ -85,7 +87,7 @@ for (const [name, text, breakIt] of broken) {
     assert.equal(await notice(page).isVisible(), true);
     await search(page, "made tar");
     await says(page, "#results-title", '1 pack for "made tar"');
-    assert.equal(await page.getByRole("button", { name: "Download", exact: true }).count(), 0);
+    assert.equal(await control(page, "Download").count(), 0);
   });
 }
 
@@ -119,7 +121,9 @@ const NO_SIZE =
 
 const RESULT = "#packs .state";
 const ENTRY = "#entries li:first-child .state";
-const press = (page, name) => page.getByRole("button", { name, exact: true }).click();
+// By its text: the accessible name goes on with the name of the file.
+const control = (page, text) => page.locator("button:visible", { hasText: new RegExp(`^${text}$`) });
+const press = (page, text) => control(page, text).click();
 
 /** As a real bot does, it goes on: the daemon sees that the page gave up when it next writes. */
 function keepSending(socket, length) {
@@ -203,7 +207,7 @@ for (const [bot, words, content, persistent] of [
     await says(page, ENTRY, RUNNING);
     await says(page, RESULT, RUNNING);
     await hasBytes(page, 1);
-    socket.write(content.subarray(half));
+    socket.end(content.subarray(half));
     await says(page, ENTRY, COMPLETE);
     await says(page, RESULT, COMPLETE);
     await says(
@@ -245,7 +249,7 @@ for (const [bot, words, content, persistent] of [
     await press(page, "Dismiss");
     await says(page, "#downloads-note", "No downloads in this browser.");
     await says(page, RESULT, "");
-    await page.getByRole("button", { name: "Download", exact: true }).waitFor();
+    await control(page, "Download").waitFor();
     // Its files are on the disk until the profile goes.
     if (persistent) await page.context().close();
   });
@@ -264,7 +268,7 @@ test("a cut transfer is never complete and leaves no file", async () => {
   await says(page, ENTRY, CUT);
   await says(page, RESULT, CUT);
   assert.deepEqual(await files(page), {});
-  assert.equal(await page.getByRole("button", { name: "Save to disk" }).count(), 0);
+  assert.equal(await control(page, "Save to disk").count(), 0);
 });
 
 /** Runs `code` in each worker, before the script of the page. */
@@ -325,6 +329,7 @@ test("a slow disk slows the bot down", async () => {
       hash.update(block);
       if (!socket.write(block)) await once(socket, "drain");
     }
+    socket.end();
   })();
   await bounded(gate, "the first write");
 
@@ -457,7 +462,7 @@ test("a complete file is still there after a reload, without the token", async (
   const content = bytes(200_000);
   const connected = offer("KeptBot", FILES.KeptBot, content.length);
   await press(page, "Download");
-  (await connected).write(content);
+  (await connected).end(content);
   await says(page, ENTRY, COMPLETE);
   const texts = await page.evaluate(async () => {
     const root = await navigator.storage.getDirectory();
@@ -571,7 +576,7 @@ test("a second tab does not break a download, and lists the file once it is comp
   await other.goto(base);
   // It waits for the lock of the download.
   await other.waitForFunction(async () => (await navigator.locks.query()).pending.length === 1);
-  socket.write(content.subarray(MIB / 2));
+  socket.end(content.subarray(MIB / 2));
 
   await says(page, ENTRY, COMPLETE);
   await says(other, ENTRY, COMPLETE);
@@ -588,7 +593,7 @@ test("removing asks first, then leaves no file", async () => {
   const page = await found("made up remove");
   const connected = offer("RemoveBot", FILES.RemoveBot, 200_000);
   await press(page, "Download");
-  (await connected).write(bytes(200_000));
+  (await connected).end(bytes(200_000));
   await says(page, ENTRY, COMPLETE);
   await saved(page);
   await page.evaluate(() => {
@@ -616,7 +621,7 @@ test("removing asks first, then leaves no file", async () => {
   assert.deepEqual(await storedNames(page), []);
   assert.equal(await page.locator("#entries li").count(), 0);
   await says(page, RESULT, "");
-  await page.getByRole("button", { name: "Download", exact: true }).waitFor();
+  await control(page, "Download").waitFor();
   assert.match(await page.evaluate(() => window.revoked.join()), /^blob:/);
 });
 
@@ -628,6 +633,7 @@ const oneStored = async () => {
   ]);
   await page.goto(base);
   await says(page, ENTRY, COMPLETE);
+  await says(page, "#downloads-status", "");
   return page;
 };
 
@@ -667,8 +673,8 @@ test("a file another tab removed is gone", async () => {
   await confirmRemoval(page);
 
   await says(page, ENTRY, GONE);
-  assert.equal(await page.getByRole("button", { name: "Remove from browser" }).count(), 0);
-  await page.getByRole("button", { name: "Dismiss" }).waitFor();
+  assert.equal(await control(page, "Remove from browser").count(), 0);
+  await control(page, "Dismiss").waitFor();
 });
 
 test("a file the browser cannot delete keeps its entry", async () => {
@@ -682,7 +688,7 @@ test("a file the browser cannot delete keeps its entry", async () => {
 
   await says(page, ENTRY, "The browser could not remove this file. Another tab may be using it. Try again.");
   assert.equal((await storedNames(page)).length, 2);
-  await page.getByRole("button", { name: "Remove from browser" }).waitFor();
+  await control(page, "Remove from browser").waitFor();
 });
 
 // The data is closed by then: nothing of it may stay without its record.
@@ -797,7 +803,7 @@ test("the room is checked only when it can be, and the browser is asked once to 
   await press(page, "Download");
   await says(page, ENTRY, "Checking the room in the browser.");
   await says(page, RESULT, "Checking the room in the browser.");
-  await page.getByRole("button", { name: "Show in Downloads" }).waitFor();
+  await control(page, "Show in Downloads").waitFor();
 
   await page.unrouteAll();
   await inWorker(page, `StorageManager.prototype.estimate = async () => { throw new Error("no estimate"); };`);
@@ -856,7 +862,7 @@ test("leaving is warned about while a download waits and runs, not before or aft
   await says(page, ENTRY, RUNNING);
   await leave(page);
 
-  socket.write(bytes(MIB / 2, MIB / 2));
+  socket.end(bytes(MIB / 2, MIB / 2));
   await says(page, ENTRY, COMPLETE);
   assert.equal(await warns(page), false);
   // A dialog here would fail the test.
@@ -904,6 +910,164 @@ test("forgetting or losing the token and searching again leave a download runnin
   await says(page, "#token-status", "The daemon no longer accepts this token. Enter it again.");
   await says(page, ENTRY, RUNNING);
 
-  socket.write(bytes(MIB / 2, MIB / 2));
+  socket.end(bytes(MIB / 2, MIB / 2));
   await says(page, ENTRY, COMPLETE);
+});
+
+/** Where the focus is, which must show. */
+async function focusIsOn(page, expected) {
+  const [node, outline] = await page.evaluate(() => {
+    const active = document.activeElement;
+    const style = getComputedStyle(active);
+    return [
+      active.getAttribute("aria-label") ?? (active.id || active.tagName),
+      `${style.outlineStyle} ${style.outlineWidth}`,
+    ];
+  });
+  assert.equal(node, expected);
+  assert.equal(outline, "solid 3px", expected);
+}
+
+test("with the keyboard only, and each change of state said once", async () => {
+  const page = await found("made up keys");
+  const press = (key) => page.keyboard.press(key);
+  const name = FILES.KeysBot;
+  await page.evaluate(() => {
+    window.said = [];
+    const status = document.querySelector("#downloads-status");
+    new MutationObserver(() => window.said.push(status.textContent)).observe(status, { childList: true });
+  });
+  const connected = offer("KeysBot", name, 200_000);
+
+  await press("Tab");
+  await focusIsOn(page, `Download ${name}`);
+  await press("Enter");
+  await focusIsOn(page, `Show in Downloads ${name}`);
+  await says(page, ENTRY, WAITING);
+  const socket = await connected;
+  socket.write(bytes(100_000));
+  await says(page, ENTRY, RUNNING);
+  socket.end(bytes(100_000, 100_000));
+  await says(page, ENTRY, COMPLETE);
+  await focusIsOn(page, `Show in Downloads ${name}`);
+  assert.deepEqual(
+    await page.evaluate(() => window.said),
+    ["Checking the room in the browser.", WAITING, RUNNING, COMPLETE].map((text) => `${name}: ${text}`),
+  );
+
+  await press("Enter");
+  await focusIsOn(page, "LI");
+  await press("Tab");
+  await focusIsOn(page, `Save to disk ${name}`);
+  await Promise.all([page.waitForEvent("download"), press("Enter")]);
+  await says(page, "#downloads-status", `${name}: ${ASKED}`);
+  await press("Tab");
+  await focusIsOn(page, `Remove from browser ${name}`);
+  await press("Enter");
+  assert.equal(await focused(page), "keep");
+  await press("Enter");
+  await focusIsOn(page, `Remove from browser ${name}`);
+  await press("Enter");
+  await press("Tab");
+  await press("Enter");
+  await says(page, "#downloads-note", "No downloads in this browser.");
+  await focusIsOn(page, "downloads-title");
+  assert.equal(await page.locator("#show-downloads").isVisible(), false);
+
+  await page.route("**/api/download*", (route) =>
+    json(route, 502, { error: "bot_refused", message: "All slots busy" }),
+  );
+  await control(page, "Download").focus();
+  await press("Enter");
+  const refused = "The request was refused. Try again later, or choose another bot.";
+  await says(page, "#downloads-status", `${name}: ${refused} Received from IRC: "All slots busy"`);
+  await page.locator("#query").focus();
+  await press("Shift+Tab");
+  await press("Shift+Tab");
+  assert.equal(await page.textContent("#show-downloads"), "Downloads (1)");
+  await focusIsOn(page, "show-downloads");
+  await press("Enter");
+  await focusIsOn(page, "downloads-title");
+  await press("Tab");
+  await focusIsOn(page, `Dismiss ${name}`);
+  await press("Enter");
+  await focusIsOn(page, "downloads-title");
+});
+
+test("the focus stays on the entry when its button goes", async () => {
+  const page = await oneStored();
+  await page.evaluate(async (name) => {
+    const root = await navigator.storage.getDirectory();
+    await (await root.getDirectoryHandle("xdcc-downloads")).removeEntry(name);
+  }, id(1));
+  await control(page, "Save to disk").focus();
+
+  await page.keyboard.press("Enter");
+
+  await says(page, ENTRY, GONE);
+  await focusIsOn(page, "LI");
+});
+
+const LONG = `${"n".repeat(396)}.mkv`;
+
+test("a name of 400 characters causes no sideways scrolling at 320px", async () => {
+  for (const colorScheme of ["light", "dark"]) {
+    const record = { name: LONG, size: 3, network: "example", bot: "b".repeat(100), number: 1, started: 1 };
+    const page = await seeded([
+      [id(1), "abc"],
+      [`${id(1)}.json`, JSON.stringify(record)],
+    ]);
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.emulateMedia({ colorScheme });
+    await page.goto(base);
+    await says(page, ENTRY, COMPLETE);
+    const overflow = (selector) =>
+      page.$eval(selector, (node) => node.scrollWidth - node.clientWidth);
+    assert.equal(await overflow("html"), 0);
+
+    await press(page, "Remove from browser");
+
+    assert.equal(await overflow("html"), 0);
+    assert.equal(await overflow("#remove-dialog"), 0);
+  }
+});
+
+const screenshots = process.env.XDCC_SCREENSHOTS;
+test("screenshots of the downloads", { skip: !screenshots && "XDCC_SCREENSHOTS is not set" }, async () => {
+  await mkdir(screenshots, { recursive: true });
+  const record = { name: "Made-up.Show.S01E01.720p.mkv", size: 3, network: "example", bot: "ExampleBot", number: 2 };
+  const page = await seeded([
+    [id(1), "abc"],
+    [`${id(1)}.json`, JSON.stringify({ ...record, started: 1 })],
+  ]);
+  await page.goto(base);
+  await enter(page, TOKEN);
+  await search(page, "made up file");
+  await page.route("**/api/download*", (route) =>
+    json(route, 502, { error: "bot_refused", message: "All slots busy, try again later" }),
+  );
+  await press(page, "Download");
+  await says(page, ENTRY, "The request was refused. Try again later, or choose another bot.");
+  await page.unrouteAll();
+  await search(page, "made up shot");
+  await says(page, "#results-title", '1 pack for "made up shot"');
+  const connected = offer("ShotBot", FILES.ShotBot, MIB);
+  await press(page, "Download");
+  (await connected).write(bytes(MIB / 2));
+  await says(page, ENTRY, RUNNING);
+
+  for (const [device, viewport] of [
+    ["phone", { width: 390, height: 844 }],
+    ["desktop", { width: 1280, height: 800 }],
+  ]) {
+    for (const colorScheme of ["light", "dark"]) {
+      await page.setViewportSize(viewport);
+      await page.emulateMedia({ colorScheme });
+      const path = (view) => join(screenshots, `${view}-${device}-${colorScheme}.png`);
+      await page.screenshot({ path: path("downloads"), fullPage: true });
+      await press(page, "Remove from browser");
+      await page.screenshot({ path: path("remove") });
+      await press(page, "Keep");
+    }
+  }
 });

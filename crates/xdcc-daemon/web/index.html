@@ -10,6 +10,7 @@
 <body>
 <header>
   <p class="brand">xdcc</p>
+  <button id="show-downloads" type="button" hidden></button>
   <button id="forget" type="button" hidden>Forget token</button>
 </header>
 <main>
@@ -53,10 +54,12 @@
   </section>
 
   <section id="downloads" aria-labelledby="downloads-title" hidden>
-    <h2 id="downloads-title">Downloads</h2>
+    <h2 id="downloads-title" tabindex="-1">Downloads</h2>
     <p id="downloads-note"></p>
     <ul id="entries" role="list"></ul>
   </section>
+
+  <p id="downloads-status" class="unseen" role="status"></p>
 
   <dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-text">
     <h2 id="remove-title">Remove this file from the browser?</h2>

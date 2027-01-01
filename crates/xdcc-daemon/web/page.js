@@ -22,6 +22,9 @@ const downloadsNotice = byId("downloads-notice");
 const downloadsSection = byId("downloads");
 const downloadsNote = byId("downloads-note");
 const entries = byId("entries");
+const downloadsTitle = byId("downloads-title");
+const downloadsStatus = byId("downloads-status");
+const showDownloads = byId("show-downloads");
 const removeDialog = byId("remove-dialog");
 const removeText = byId("remove-text");
 const keepButton = byId("keep");
@@ -194,6 +197,12 @@ function stateLines() {
   return { state, answer, said };
 }
 
+// Buttons repeat in the lists: the name tells them apart.
+function label(node, fileName, text = node.textContent) {
+  node.textContent = text;
+  node.setAttribute("aria-label", `${text} ${fileName}`);
+}
+
 function field(...buttons) {
   const node = element("div", ...buttons);
   node.className = "field";
@@ -205,7 +214,7 @@ function item(pack) {
   const time = element("time", dates.format(seen));
   time.dateTime = seen.toISOString();
   const node = card(pack, ["Last seen", time]);
-  const result = { ...stateLines(), download: null };
+  const result = { ...stateLines(), download: null, name: clean(pack.file_name) };
   result.button = button("Download", (event) => {
     // The second click of a double click.
     if (event.detail > 1) return;
@@ -216,6 +225,7 @@ function item(pack) {
       download.entry.node.focus();
     }
   });
+  label(result.button, result.name);
   node.append(field(result.button), result.state, result.answer);
   return node;
 }
@@ -239,6 +249,8 @@ const isBusy = ({ state }) => state === "checking" || state === "waiting" || sta
 
 // Shows the state in the entry and in the result that started the download.
 function paint(download, state, text = STATES[state], message = "") {
+  const changed = state !== download.state || text !== download.text;
+  const focused = document.activeElement;
   Object.assign(download, { state, text, message });
   // Only while leaving would lose something.
   const listen = [...kept].some(isBusy) ? addEventListener : removeEventListener;
@@ -247,21 +259,37 @@ function paint(download, state, text = STATES[state], message = "") {
   write(entry, download);
   entry.save.hidden = entry.remove.hidden = state !== "complete" && state !== "asked";
   entry.dismiss.hidden = !isOver(download);
+  const name = clean(download.name);
+  for (const node of [entry.save, entry.remove, entry.dismiss]) label(node, name);
+  // The focused button is gone: stay on its entry.
+  if (entry.node.contains(focused) && focused.hidden) entry.node.focus();
+  if (changed) {
+    const said = message === "" ? "" : ` Received from IRC: "${message}"`;
+    downloadsStatus.textContent = `${name}: ${text}${said}`;
+  }
   if (result.download === download) {
     write(result, download);
-    result.button.textContent = isOver(download) ? "Download" : "Show in Downloads";
+    label(result.button, result.name, isOver(download) ? "Download" : "Show in Downloads");
   }
+}
+
+function countDownloads() {
+  showDownloads.textContent = `Downloads (${kept.size})`;
+  showDownloads.hidden = kept.size === 0;
 }
 
 function forgetDownload(download) {
   kept.delete(download);
   URL.revokeObjectURL(download.url);
+  const focused = download.entry.node.contains(document.activeElement);
   download.entry.node.remove();
+  countDownloads();
+  if (focused) downloadsTitle.focus();
   const { result } = download;
   if (result.download === download) {
     result.download = null;
     write(result, null);
-    result.button.textContent = "Download";
+    label(result.button, result.name, "Download");
   }
   downloadsNote.textContent = kept.size === 0 ? "No downloads in this browser." : "";
 }
@@ -353,6 +381,7 @@ function addEntry(pack, download) {
   kept.add(download);
   const older = [...entries.children].find((other) => Number(other.dataset.started) < download.started);
   entries.insertBefore(node, older ?? null);
+  countDownloads();
   downloadsSection.hidden = false;
 }
 
@@ -367,7 +396,7 @@ function startDownload(pack, result) {
   for (const old of kept) {
     if (old.key === packKey(pack) && isOver(old)) forgetDownload(old);
   }
-  const download = { id: crypto.randomUUID(), started: Date.now(), result };
+  const download = { id: crypto.randomUUID(), name: pack.file_name, started: Date.now(), result };
   result.download = download;
   addEntry(pack, download);
   downloadsNote.textContent = "";
@@ -445,7 +474,8 @@ async function inspect(directory, id) {
 
 function showStored(id, record) {
   const { name, size: bytes, network, bot, number, started } = record;
-  const download = { id, name, started, result: {} };
+  // As if already complete: a file listed on opening is no change to announce.
+  const download = { id, name, started, result: {}, state: "complete", text: STATES.complete };
   addEntry({ file_name: name, approximate_size: bytes, network, bot, number }, download);
   showExactSize(download, bytes);
   paint(download, "complete");
@@ -706,6 +736,7 @@ searchForm.addEventListener("submit", (event) => {
   search();
 });
 more.addEventListener("click", showMore);
+showDownloads.addEventListener("click", () => downloadsTitle.focus());
 keepButton.addEventListener("click", () => removeDialog.close());
 forget.addEventListener("click", () => {
   dropToken();
