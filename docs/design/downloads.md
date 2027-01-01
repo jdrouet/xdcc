@@ -1,8 +1,10 @@
 # Downloads
 
-Design of the downloads in the web UI, for issue #10. It adds to the [search page](search-page.md): its tokens, its names and its rules apply here and are not repeated. Progress and cancel (#11) and resume (#12) are not designed, only [given a place](#room-for-the-next-stories).
+Design of the downloads in the web UI, for issues #10 and #12. It adds to the [search page](search-page.md): its tokens, its names and its rules apply here and are not repeated. Progress and cancel (#11) and the queue of a bot (#13) are not designed, only [given a place](#room-for-the-next-stories).
 
-**Job:** when I have found a pack, I want to get its file on my disk from the same page, so I don't need another program.
+**Job:** when I have found a pack, I want to get its file on my disk from the same page, so I don't need another program. When it is interrupted, I want it to continue where it stopped, so a network problem doesn't cost me hours.
+
+**State:** for #12, the [daemon part](#daemon-api) is built. The page part (resume, partial files) is not yet: what this document says the page does about it describes the next change.
 
 ## Decisions
 
@@ -12,20 +14,23 @@ Design of the downloads in the web UI, for issue #10. It adds to the [search pag
 | Result | One button. It starts the download, then leads to it | The result can be far from the section |
 | Saving | `<a download>` on a `blob:` address, in every browser | See [Saving](#saving) |
 | Removing | Always the user's choice, with a confirmation | The page can't know that the copy on the disk is complete |
-| Failed download | Its partial file is deleted at once, the reason stays until dismissed | Without resume, a partial file is useless |
-| Partial file of a closed page | Deleted when the page opens again, and the page says so | Same, and it must not use room unseen |
-| Forgotten or refused token | Running downloads continue, stored files stay | The daemon checks the token when a download starts. Losing hours of transfer needs a clearer request |
-| Writing | `createSyncAccessHandle()` in a worker, `download.js`, not `createWritable()` | Bytes land in the file as they arrive, which #12 needs, and Safari 15.2 has it. `createWritable()` only commits on `close()`, Safari has it from 26, and [WebKit bug 337393](https://bugs.webkit.org/show_bug.cgi?id=337393) leaves a second copy that is never deleted |
+| Interrupted download | Its partial file is kept, with an entry, until it is completed or the user removes it | It can hold hours of transfer, and it must not use room unseen |
+| Cut transfer | The page resumes by itself, at most 5 times in a row, then lets the user do it | See [Automatic attempts](#automatic-attempts) |
+| Bot that can't resume | "Start again", with a confirmation. The partial file goes only when the bot sends the file again | If the bot is gone by then, nothing is lost |
+| Pack that offers another file | The download stops and the partial file stays. No "Start again" | The new file is another download: the user may not want it |
+| Partial file of a closed page | Listed as "Interrupted" when the page opens. Nothing resumes by itself then | Opening the page to search must not start a transfer |
+| Forgotten or refused token | Running downloads continue, stored files stay, complete or not. No new attempt without a token | The daemon checks the token when a transfer starts. Losing hours of transfer needs a clearer request |
+| Writing | `createSyncAccessHandle()` in a worker, `download.js`, not `createWritable()` | Bytes land in the file as they arrive, which resuming needs, and Safari 15.2 has it. `createWritable()` only commits on `close()`, Safari has it from 26, and [WebKit bug 337393](https://bugs.webkit.org/show_bug.cgi?id=337393) leaves a second copy that is never deleted |
 
 ## Worker
 
-There is one worker per download. It checks the room, calls `fetch`, writes the file and its record, and deletes both on failure. The page only does the UI. The page sends the token with `postMessage`, and the worker uses it only in the `Authorization` header.
+There is one worker per download. It checks the room, calls `fetch`, and writes the file and its records. On failure it closes the file and keeps it. The page only does the UI. The page sends the token with `postMessage`, and the worker uses it only in the `Authorization` header.
 
 `new Worker()` is a trusted types sink. The page creates one policy, `download`, whose `createScriptURL` ignores its input and returns `"download.js"`. A browser without `trustedTypes` gets the plain string. The [content security policy](search-page.md#security) allows no other policy.
 
 ## Flow
 
-1. The page opens, lists the files stored in the browser, and deletes the abandoned partial files. If it can't download, it says why and shows no "Download" button.
+1. The page opens, and lists the files stored in the browser, complete or interrupted. If it can't download, it says why and shows no "Download" button.
 2. The user chooses "Download" on a result. An entry appears in "Downloads".
 3. The page checks the room with the announced size. If it is too small, the download fails there: nothing is asked of the bot.
 4. The page asks the daemon, and waits for the bot.
@@ -33,7 +38,22 @@ There is one worker per download. It checks the room, calls `fetch`, writes the 
 6. The file is complete. The user chooses "Save to disk", and the browser shows its own progress or question.
 7. The user checks the file on the disk, then chooses "Remove from browser" and confirms.
 
-Steps 3 to 5 can end in a [failure](#failures). "Download" on the result then starts again from step 3.
+Steps 3 to 5 can end in a [failure](#failures):
+
+- **Before the file started**: the download has failed. "Download" on the result starts again from step 3.
+- **After**: the download is interrupted, and its partial file stays.
+
+An interrupted download continues like this:
+
+1. After a cut, the page waits, then resumes by itself. After a page or a browser was closed, the user chooses "Resume".
+2. The page checks the room for the missing bytes, then asks the daemon for the rest of the same file.
+3. The bytes go after those already there, until the file is complete. Another cut goes back to step 1.
+
+It can also stop there:
+
+- **The attempts are used up, or the cause can't go away by itself**: the entry says why, with "Resume" and "Remove from browser".
+- **The bot does not continue the file**: "Start again" is offered too.
+- **The pack offers another file**: nothing is written. The partial file stays until the user removes it.
 
 ## Structure
 
@@ -63,6 +83,13 @@ Size about 7 MB   Bot OtherBot   Network example   Pack #3
 The bot did not offer the file within 60 seconds. ...
 Received from IRC: "All slots busy"
 [ Dismiss ]
+----------------------------------------------------
+Large.File.mkv
+Size 2.1 GB (2,254,857,830 bytes)   Bot ExampleBot
+Network example   Pack #7
+1.4 GB of 2.1 GB are kept in this browser. "Resume"
+continues the download.
+[ Resume ] [ Remove from browser ]
 ```
 
 ```html
@@ -102,7 +129,8 @@ A result gets this after its `dl`, and an entry the same with its own buttons:
 In a result, the button comes before the state, so it doesn't move when the text changes. In an entry, the buttons come last.
 
 - **Entries**: the newest first. Each is a `li` with `tabindex="-1"`, the name and a `dl` built like those of a result, without "Last seen".
-- **Name**: the announced one until the answer arrives, then the one of the answer.
+- **Order of the buttons**: "Save to disk", "Resume", "Start again", "Stop trying", "Remove from browser", "Dismiss". Only those of the state are shown.
+- **Name**: the announced one until the answer arrives, then the one of the answer. An interrupted download keeps the one of its first answer.
 - **Size**: as in a result until the answer arrives, then the exact one without "about", followed by the bytes: "45 MB (47,185,920 bytes)", or "0.5 KB (512 bytes)". An exact size of 0 shows "0 KB".
 - **Result**: its state repeats the text of its entry for as long as the result is on the page. Results of a new search start without state.
 - **"Downloads (n)"**: shown in both views while there are entries. `n` counts them all.
@@ -117,7 +145,8 @@ In a result, the button comes before the state, so it doesn't move when the text
 | --- | --- |
 | Nothing stored | No "Downloads" section, no button in the header |
 | Stored files | The section, one "Complete" entry per file, in both views |
-| Abandoned partial files deleted | Section with the note "Incomplete downloads from an earlier visit were deleted." |
+| Interrupted downloads | The section, one "Interrupted" entry per partial file, in both views |
+| Partial files without a readable record deleted | Section with the note "Incomplete downloads that cannot be resumed were deleted." These come from an earlier version of the page, or from a crash before the first bytes |
 | Last entry removed or dismissed | The section stays until the page is reloaded, with the note "No downloads in this browser." |
 | Not a secure context | Notice: "Downloads need HTTPS. This page was opened without it, so it can only search. Open it with HTTPS or through an SSH tunnel: see "From another machine" in the README." |
 | Missing storage functions | Notice: "This browser cannot store downloads, so this page can only search. Update the browser or use another one." |
@@ -132,61 +161,99 @@ With a notice, results have no "Download" button, and searching works as before.
 | Not started | None | Download | No entry |
 | Checking | "Checking the room in the browser." | Show in Downloads | None |
 | Waiting | "Asking the bot for the file. The answer can take 2 minutes. Keep this page open." | Show in Downloads | None |
-| Running | "Downloading. Keep this page open: closing it stops the download, and the partial file is lost." | Show in Downloads | None |
+| Running | "Downloading. Keep this page open: closing it stops the download. You can resume it later." | Show in Downloads | None |
+| Will resume | "The download was interrupted. {stored} of {size} are kept. The page tries again at {time}, attempt {n} of 5. Keep this page open." | Show in Downloads | Stop trying |
+| Asking again | "Asking the bot to continue the file. The answer can take 2 minutes. Keep this page open." | Show in Downloads | None |
+| Interrupted | {kept}, after the reason if there is one. See [Failures](#failures) | Show in Downloads | Resume, Remove from browser |
+| Not continued | "The bot did not continue the file from where it stopped. It may not be able to. Wait 30 seconds, then choose "Resume" to ask once more, or "Start again" to download the whole file. {stored} of {size} are kept until then." | Show in Downloads | Resume, Start again, Remove from browser |
+| Another file | "The bot now offers another file under this pack number. The download stopped, and nothing of the other file was added. {stored} of {size} are kept. "Resume" works only if the bot offers the first file again. To get the new file, wait 30 seconds, then search for it." | Download | Resume, Remove from browser |
+| In another tab | "Another tab of this browser is downloading this file, or is about to. This entry changes when that tab stops." | Show in Downloads | None |
 | Complete | "Complete. Save it to keep it: the browser may delete its copy. Saving needs the same room again on your disk." | Show in Downloads | Save to disk, Remove from browser |
 | Asked to save | "The browser was asked to save this file. This page cannot see when it is done: look at the downloads of the browser, and keep this page open until then." | Show in Downloads | Save to disk, Remove from browser |
 | Failed | See [Failures](#failures) | Download | Dismiss |
 | Gone | "This file is no longer in the browser storage. Another tab or the browser may have removed it." | Download | Dismiss |
 | Removed or dismissed | None | Download | No entry |
 
+- `{stored}` and `{size}` are written like the exact size, without "about" and without the bytes: "1.4 GB of 2.1 GB".
+- `{kept}` is: "{stored} of {size} are kept in this browser. "Resume" continues the download."
+- `{time}` is the time of day with its seconds, "15:16:05": `Intl.DateTimeFormat("en-GB", { timeStyle: "medium" })`. No countdown: it would change each second for nothing.
+- "Interrupted" has no reason when the page finds the file on opening, and after "Stop trying".
+- "Not continued" and "Another file" last until the page closes. The file then opens as "Interrupted", and resuming it tells again.
+
 "Asked to save" is never written as "Saved". It lasts until the page closes: a stored file opens as "Complete".
 
-The page finds a file "Gone" when the user saves or removes it. Another tab's files appear after a reload: the list isn't kept in step between tabs.
+The page finds a file "Gone" when the user saves, resumes or removes it. Another tab's new files appear after a reload: the list isn't kept in step between tabs, except for an entry "In another tab".
 
 Choosing "Download" for a pack whose entry has failed or is gone replaces that entry. For a complete one it starts another download, with its own file: the pack may have changed.
 
-### Removing
+Results of a new search don't know the entries. So "Download" first looks for an "Interrupted" or "Will resume" entry of the same network, bot, pack number and file name, the newest first. If there is one, "Download" resumes it at once, and the result follows that entry. Otherwise it starts a new download. This avoids a second partial file of the same pack. "Not continued" and "Another file" are not looked for: there, "Download" gets the file of the pack as it is now, next to the partial one.
 
-The dialog says: "{name} will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has {n} bytes."
+### Removing and starting again
+
+One dialog serves three cases. Its title, text and second button change:
+
+| Case | Title | Text | Buttons |
+| --- | --- | --- | --- |
+| Complete file | "Remove this file from the browser?" | Below | Keep, Remove |
+| Partial file | "Remove this incomplete download?" | "{name} is incomplete. The {stored} kept in this browser will be deleted. This cannot be undone." | Keep, Remove |
+| Start again | "Start this download again?" | "{name} will be downloaded from the beginning. The {stored} kept in this browser will be deleted when the bot sends the file. This cannot be undone." | Keep, Start again |
+
+For a complete file, the dialog says: "{name} will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has {n} bytes."
 
 "Keep" has the focus. Escape does the same. If the browser can't delete the file, the entry stays with "The browser could not remove this file. Another tab may be using it. Try again."
+
+"Start again" asks the bot for the whole file, with the texts of "Checking", "Waiting" and "Running". The partial file is emptied only when the daemon answers with the file and the exact size fits. Then the partial record is rewritten, and the entry takes the name and the size of that answer, which can be another file. If the request fails before, the partial file is intact and the entry is "Interrupted" with the reason.
 
 Use `<dialog>` with `showModal()`, not `confirm()`: `confirm()` blocks the script, and the daemon cuts a transfer that nobody reads for 120 seconds.
 
 ### Failures
 
-Before the file starts:
+A failed attempt ends in one of two states, whatever its cause:
 
-| Cause | Text |
-| --- | --- |
-| Not enough room, announced size | "Not enough room in the browser. This file needs about {size}, and the browser reports about {free} left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk." |
-| `400` `invalid_pack` | "The daemon cannot read this request. Search again and retry." |
-| `401` | "The daemon no longer accepts this token. Enter it again, then start the download again." |
-| `404` `unknown_pack` | "This pack is no longer in the index. Search again." |
-| `409` `bot_busy` | "This bot is busy with another download, or a request to it was given up less than 30 seconds ago. Each bot sends one file at a time. Try again later." |
-| `502` `bot_offline` | "The bot is not on the network. Try again later, or choose another bot." |
-| `502` `no_such_pack` | "The bot says that this pack does not exist. Its list may have changed." |
-| `502` `bot_queued` | "The bot has no free place and put the request in its queue. The daemon cannot wait there, so it left the queue. Try again later." |
-| `502` `bot_refused` | "The request was refused. Try again later, or choose another bot." |
-| `502` `offer_refused` | "The bot offered the file in a way that the daemon does not support. Choose another bot." |
-| `502` `address_refused` | "The bot gave a private address, and the daemon does not connect to those. Choose another bot." |
-| `502` `transfer_failed` | "The daemon could not get the file from the bot. Wait 30 seconds and try again, or choose another bot." |
-| `503` `network_down` | "The daemon is not connected to this network. Try again in a few minutes." |
-| `503` `too_many_downloads` | "The daemon already runs {max} downloads, its limit. Wait until one ends." |
-| `503` `unavailable` | "The index is too busy to answer. Try again." |
-| `504` `bot_silent` | "The bot did not offer the file within 60 seconds. Wait 30 seconds and try again, or choose another bot." |
-| `500`, other status, unknown code | "The daemon could not start the download. Try again. If it continues, check the logs of the daemon." |
-| No answer, or none in 180 seconds | "Cannot reach the daemon, or it stopped before answering. Check your connection and try again." |
-| `200` without a valid `Content-Length`, or with a `Content-Encoding` | "The size of the file is missing, so this page could not tell if it is complete. If the daemon is behind a proxy, turn off its compression for downloads." |
+- **Failed**, if the browser has no partial file of this download. The text is the one of the tables.
+- **Interrupted**, if it has one. The text is the one of the tables, then `{kept}`. Example: "The bot is not on the network. Try again later, or choose another bot. 1.4 GB of 2.1 GB are kept in this browser. "Resume" continues the download."
 
-Once the daemon answers with the file. All end with "The partial file was deleted.", except the first, where no file exists yet:
+Before both, write "Stopped after 5 attempts." when the automatic attempts are used up. Causes marked "yes" under "Again" let the [automatic attempts](#automatic-attempts) go on.
 
-| Cause | Text |
-| --- | --- |
-| Not enough room, exact size | "Not enough room in the browser. This file has {size}, and the browser reports about {free} left. The download was stopped. Remove stored files from the browser, or free some space on this disk." |
-| Storage full while writing | "The browser storage is full. Remove stored files from the browser, or free some space on this disk." |
-| Other write error | "The browser could not write the file." |
-| Connection cut, another number of bytes than announced, or no byte for 180 seconds | "The connection closed before the end of the file. This page cannot know why: it can be the bot, the daemon or your connection. The logs of the daemon may say more." |
+Before the file starts, or starts again:
+
+| Cause | Text | Again |
+| --- | --- | --- |
+| Not enough room, announced size | "Not enough room in the browser. This file needs about {size}, and the browser reports about {free} left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk." | no |
+| Not enough room, to resume | "Not enough room in the browser. The rest of this file needs {missing}, and the browser reports about {free} left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk." | no |
+| No token in this tab | "Resuming needs the token. Enter it, then try again." Nothing is sent | no |
+| `400` `invalid_pack` | "The daemon cannot read this request. Search again and retry." | no |
+| `401` | "The daemon no longer accepts this token. Enter it again, then try again." | no |
+| `404` `unknown_pack` | "This pack is no longer in the index. Search again." | no |
+| `409` `bot_busy` | "This bot is busy with another download, or a request to it was given up less than 30 seconds ago. Each bot sends one file at a time. Try again later." | yes |
+| `502` `bot_offline` | "The bot is not on the network. Try again later, or choose another bot." | yes |
+| `502` `no_such_pack` | "The bot says that this pack does not exist. Its list may have changed." | no |
+| `502` `bot_queued` | "The bot has no free place and put the request in its queue. The daemon cannot wait there, so it left the queue. Try again later." | yes |
+| `502` `bot_refused` | "The request was refused. Try again later, or choose another bot." | yes |
+| `502` `offer_refused` | "The bot offered the file in a way that the daemon does not support. Choose another bot." | no |
+| `502` `address_refused` | "The bot gave a private address, and the daemon does not connect to those. Choose another bot." | no |
+| `502` `transfer_failed` | "The daemon could not get the file from the bot. Wait 30 seconds and try again, or choose another bot." | yes |
+| `503` `network_down` | "The daemon is not connected to this network. Try again in a few minutes." | yes |
+| `503` `too_many_downloads` | "The daemon already runs {max} downloads, its limit. Wait until one ends." | yes |
+| `503` `unavailable` | "The index is too busy to answer. Try again." | yes |
+| `504` `bot_silent` | "The bot did not offer the file within 60 seconds. Wait 30 seconds and try again, or choose another bot." | yes |
+| `502` `not_resumed`: the bot does not continue the file, no agreement or from another position | The state "Not continued" | no |
+| `409` `other_file`: the pack offers a file with another name or another exact size | The state "Another file" | no |
+| `502`, `503`, `504` with an unknown code or without JSON | "The daemon could not start the download. Try again. If it continues, check the logs of the daemon." A reverse proxy answers this while the daemon restarts | yes |
+| `500`, any other status | "The daemon could not start the download. Try again. If it continues, check the logs of the daemon." | no |
+| No answer, or none in 180 seconds | "Cannot reach the daemon, or it stopped before answering. Check your connection and try again." | yes |
+| `200` without a valid `Content-Length`, or with a `Content-Encoding` | "The size of the file is missing, so this page could not tell if it is complete. If the daemon is behind a proxy, turn off its compression for downloads." | no |
+
+The daemon must tell apart "the bot made no offer", which is `bot_silent`, and "the bot made an offer but did not continue the file". Only the second leads to "Not continued".
+
+Once the daemon answers with the file:
+
+| Cause | Text | Again |
+| --- | --- | --- |
+| Not enough room, exact size | "Not enough room in the browser. This file has {size}, and the browser reports about {free} left. The download was stopped. Remove stored files from the browser, or free some space on this disk." | no |
+| Storage full while writing | "The browser storage is full. Remove stored files from the browser, or free some space on this disk." | no |
+| Other write error | "The browser could not write the file." | no |
+| Connection cut, another number of bytes than announced, or no byte for 180 seconds | "The connection closed before the end of the file. This page cannot know why: it can be the bot, the daemon or your connection. The logs of the daemon may say more." | yes |
 
 When the JSON has a `message`, show it under the text as "Received from IRC: "{message}"", through `clean`, in a `bdi`, with `textContent`. It can come from the bot or from the IRC server, so don't attribute it to the bot. Ignore a `message` that isn't a string, and a `max` that isn't a number: then write "The daemon already runs as many downloads as it can."
 
@@ -194,39 +261,75 @@ A `401` also does what it does for a search: token removed, results removed, tok
 
 ## Behaviour
 
+### Automatic attempts
+
+They start when a transfer is cut after the file started, in a page that is still open. The first request of a download, and one that the user makes with "Resume" or "Start again", are not repeated if they fail before the file starts: the user is there and sees why.
+
+| Attempt | 1 | 2 | 3 | 4 | 5 |
+| --- | --- | --- | --- | --- | --- |
+| Wait before it | 10 s | 45 s | 90 s | 3 min | 5 min |
+
+- The wait starts when the transfer is cut, or when the attempt before has failed. Together they last over 10 minutes, which leaves time for a daemon that restarts and logs in again.
+- Only the first wait is under 30 seconds: a cut transfer frees its bot at once, but a withdrawn request reserves it for 30 seconds.
+- A transfer that ran for 5 minutes resets the count. A large file can then survive many cuts, while a bot that hangs up at once is asked 5 times and no more.
+- A cause marked "no" ends the attempts at once.
+- Each attempt uses the token that the tab has at that moment. Without one, the attempts end with "Resuming needs the token." So "Forget token" during a wait changes nothing if a token is entered before the next attempt.
+- "Stop trying" ends the wait and leaves the entry "Interrupted". "Resume" then asks at once, so there is no "Resume now".
+- After a wait, the attempt goes through the room check without showing "Checking", then shows "Asking again".
+
+### Resuming
+
+- The bytes already there are never replaced by those of another file. Before writing, the name and the exact size of the offer must be those of the partial record. Two files with the same name and the same size can't be told apart: checksums are out of scope.
+- The worker flushes the file at least every 4 MiB, and when a transfer is cut. After a crash of the computer, the last bytes of a file may be missing although its size counts them. So the first attempt after "Resume" goes back 8 MiB from the end of the file, or to its beginning. An automatic attempt goes back by nothing.
+- Once the daemon agrees to the position, and not before, the worker cuts the file to that position, then writes after it. The size of the file is then always the number of its good bytes, give or take the last flush.
+- From position 0, the page asks for the whole file, and still checks the name and the size.
+- The position is always under the exact size, so there is always a byte to ask for.
+
 ### Room
 
 - The first check runs before the bot is asked. It compares the announced size with `quota - usage`, from `navigator.storage.estimate()`, minus what the running downloads of this tab still have to write. The second compares the exact size with `quota - usage`.
+- To resume, there is one check, before asking: the exact size minus the position, against the same room as the first check. To start again, it is the exact size minus the bytes that will be deleted. "Will resume" and "Asking again" count as running downloads: their missing bytes are reserved.
+- A partial file keeps its room, also when the storage is full. The user decides what to remove.
 - The estimate is no proof of room: recent Chrome may report a quota of the usage plus 10 GiB instead of the real room, and other tabs may use the same room. A download can still end with "Storage full", and a file above 10 GiB can be refused although it would fit.
 - Skip the first check for a size of 0, which means unknown. Skip both when `estimate()` fails: the write will tell.
 - On the first "Download" of a page, call `navigator.storage.persist()` without waiting for the answer. Firefox asks the user a question, and raises its limit of at most 10 GiB per site if they accept. The text "the browser may delete its copy" stays in every case. Safari, for one, deletes it after 7 days of use without the user touching the page.
 
 ### Complete or not
 
-- Each download has its data in a file named with a random identifier, never with a name from a bot, so two downloads can't overwrite each other. Its record is `<identifier>.json`: name, exact size, network, bot, pack number, time of the start. The record never holds the token. Both are in the `xdcc-downloads` directory of the storage, because other programs may share the origin over time.
+- Each download has its data in a file named with a random identifier, never with a name from a bot, so two downloads can't overwrite each other. All files are in the `xdcc-downloads` directory of the storage, because other programs may share the origin over time.
+- Next to it, `<identifier>.part` is the partial record, and `<identifier>.json` the record of a complete file. Both hold the name, exact size, network, bot, pack number and time of the start, in the format of #10. Neither holds the token. Two files, because a crash while rewriting a single one could lose a finished download, and because the records written before #12 stay valid as they are.
+- The worker writes the partial record when the daemon first answers with the file, before any byte.
 - A download commits in this order:
   1. The response ends without error.
-  2. The bytes written equal `Content-Length`.
+  2. The data file has the exact size of the partial record.
   3. The worker flushes, then closes the data file.
-  4. The worker writes the record.
+  4. The worker writes the record, then deletes the partial record.
   5. The worker releases the lock.
 
-  If closing the file or writing the record fails, the worker removes the data and the record.
-- **A file without a valid record, or with another size than its record says, is never offered.**
-- On opening, only files named like `crypto.randomUUID()` are looked at: any other file is left alone. A file is partial only when its record is absent or malformed, or when its size differs. It is then deleted. If reading the record fails for any other reason, leave the file alone.
+  If closing the file or writing the record fails, the worker removes the record and keeps the data and the partial record: the download is interrupted.
+- **A file without a valid record, or with another size than its record says, is never offered for saving.**
+- On opening, only files named like `crypto.randomUUID()`, alone or with one of the two extensions, are looked at: any other file is left alone. If reading a record fails for another reason than its absence, leave the file alone. Otherwise:
+
+  | Found | Result |
+  | --- | --- |
+  | Valid record, data of its size | "Complete". Delete a partial record left there |
+  | No such record, valid partial record, data not larger than its size | "Interrupted" |
+  | Anything else | Deleted. The note says so if there was data |
 
 ### Several tabs
 
-- A download holds an exclusive Web Lock named after its identifier, from before its file exists until its record is written or the file is deleted. The browser frees it when the tab closes or crashes.
-- On opening, for a file without a record, the page queues for its lock, without `ifAvailable`: right after a reload, the old worker may still hold it. With the lock, it reads the record again, lists the file if there is one, and deletes it otherwise.
-- "Remove" takes the same lock and deletes under it, the data first, then the record. The page can't see that another tab is saving the file: the text of the dialog covers that.
+- A download holds an exclusive Web Lock named after its identifier, from before its file exists until it is complete, failed or interrupted, also while it waits for the next attempt. The browser frees it when the tab closes or crashes.
+- On opening, for a file without a record, the page shows "In another tab" if the lock is held and there is a partial record, and nothing if there is none. It queues for the lock in both cases: right after a reload, the old worker may still hold it. With the lock, it reads the files again and applies the table above.
+- "Resume", "Start again" and the removal of a partial file ask for the lock with `ifAvailable`. If another tab has it, nothing is written or deleted, the entry shows "In another tab", and the page queues as on opening. It doesn't resume by itself when the lock comes: it shows what it finds.
+- With the lock, they read the files again before anything else, as another tab may have changed them. A file that is now complete is shown as "Complete", and is neither resumed nor deleted. One that is absent is "Gone". Otherwise the position comes from the size just read.
+- The removal deletes under the lock, the data first, then the records. The page can't see that another tab is saving the file: the text of the dialog covers that.
 
 ### While downloads run
 
 - Downloads are independent of the one running search request: a new search, "Show more" or "Forget token" doesn't cancel them, and they don't use its 15 second limit.
-- Listen to `beforeunload` only while a download is checking, waiting or running. The browser writes the text. Safari on iOS has no such warning, which is why "Keep this page open" is written in the state.
+- Listen to `beforeunload` only while a download is checking, waiting, running, asking again or about to resume. The browser writes the text. Safari on iOS has no such warning, which is why "Keep this page open" is written in the state.
 - The worker waits for each write before the next read, so it reads only as fast as the storage writes.
-- "Forget token" shows "Token forgotten in this tab. Running downloads continue, and files stay in this browser until you remove them." when there are entries, and its usual text otherwise.
+- "Forget token" shows "Token forgotten in this tab. Running downloads continue, but cannot resume without a token. Files, complete or not, stay in this browser until you remove them." when there are entries, and its usual text otherwise.
 - Ignore the second click of a double click (`event.detail > 1`) on the button of a result.
 
 ### Saving
@@ -249,11 +352,12 @@ Rules, because the file is hostile and a `blob:` address belongs to the origin o
 ## Focus and announcements
 
 - "Download" keeps the focus and becomes "Show in Downloads". That one moves the focus to the entry.
-- "Downloads (n)" moves the focus to the "Downloads" heading. So do "Dismiss" and a confirmed removal. "Keep" gives the focus back to "Remove from browser".
+- "Downloads (n)" moves the focus to the "Downloads" heading. So do "Dismiss" and a confirmed removal. "Keep" gives the focus back to the button that opened the dialog. A confirmed "Start again" moves it to the entry.
 - Nothing else moves the focus. A download that ends, or a list that loads, never does. The one exception is the `401`, as for a search.
 - If the focused button disappears because the state changed, move the focus to the entry.
 - At each change of state, write "{name}: {text}" in `downloads-status`, with the message from IRC if there is one. It is the only live region: the `.state` texts are not, or everything would be said twice.
-- Buttons repeat in the lists, so each has an `aria-label` that starts with its visible text: "Download {name}", "Save to disk {name}". Update both together.
+- Automatic attempts would talk for 10 minutes. Announce the first "Will resume" after a cut, then only what ends the attempts: "Running", or the state where they stop. The text of the entry still changes each time.
+- Buttons repeat in the lists, so each has an `aria-label` that starts with its visible text: "Download {name}", "Save to disk {name}", "Resume {name}". Update both together.
 - Tab order is the order of the page: header, view, entries. Everything works with Tab, Enter, Space, and Escape in the dialog.
 
 ## Visual design
@@ -262,7 +366,7 @@ No new token.
 
 - **Header**: `.brand` gets `margin-right: auto`, so both buttons stay on the right and wrap together on a phone.
 - **Notice**: `1px solid var(--border)`, `--radius`, `--space-4` of padding, `--text` on `--bg`. It is information, not an error.
-- **State**: `0.875rem`, `--text`, or `--error` for "Failed" and "Gone". `--space-2` above and below. The message from IRC is `--muted`.
+- **State**: `0.875rem`, `--text`, or `--error` for "Failed", "Gone", "Not continued", "Another file", and "Interrupted" with a reason. "Interrupted" without a reason and "Will resume" are no errors. `--space-2` above and below. The message from IRC is `--muted`.
 - **Buttons**: the existing plain style. "Search" stays the only filled button. Buttons of an entry are in a `.field`, so they wrap.
 - **Dialog**: `--bg`, `--text`, `1px solid var(--border)`, `--radius`, `--space-4` of padding, `max-width: min(32rem, calc(100% - 2rem))`. Long names wrap. It scrolls inside when the screen is small.
 - **`.unseen`**: hidden from the eye, read by screen readers: `position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap`.
@@ -271,8 +375,9 @@ There is still no breakpoint. At 320px wide, buttons take several lines and noth
 
 ## Room for the next stories
 
-- **#11**: percentage, speed and time left go between the state and the buttons of an entry. "Cancel" is the button of "Waiting" and "Running".
-- **#12**: "Resume" goes before "Dismiss" in a failed entry. That story changes the rules that delete partial files.
+- **#11**: percentage, speed and time left go between the state and the buttons of an entry. They count the bytes already there, so a resumed download doesn't restart at 0%. "Cancel" is the button of "Waiting", "Asking again" and "Running". It deletes the partial file, where "Stop trying" keeps it.
+- **#13**: waiting in the queue of a bot is another state between "Waiting" and "Running". `bot_queued` then no longer ends an attempt.
+- **#55**: until it is done, a silent bot can stay busy for 120 seconds after the browser lost the connection. Attempts 1 and 2 can then end with `bot_busy`, and the next ones come late enough.
 
 ## Browser support
 
@@ -313,30 +418,62 @@ Not verified:
 4. "Remove from browser", confirmed, leaves no file and no record in the storage. "Keep" and Escape change nothing.
 5. With a small `quota`, "Download" shows the message and no request reaches `/api/download`.
 6. With a good announced size but a larger exact one, the download stops with the exact message.
-7. A response cut before its end never shows "Complete", and leaves nothing in the storage, also after a reload.
-8. Each failure of the tables shows its exact text. A `message` with markup or `U+202E` appears as text, cleaned.
-9. `beforeunload` is prevented while a download checks, waits or runs, and not before or after.
+7. A response cut before its end never shows "Complete" and never offers "Save to disk", also after a reload.
+8. Each failure of the tables shows its exact text, alone without a partial file, and followed by `{kept}` with one. A `message` with markup or `U+202E` appears as text, cleaned.
+9. `beforeunload` is prevented while a download checks, waits, runs, asks again or is about to resume, and not before or after.
 10. Without a secure context, the notice shows before the token is entered, and searching works. The same for missing functions and for a `getDirectory()` that fails.
-11. After a reload, a complete file can be saved and removed. An abandoned partial file is gone and the note says so.
-12. Opening a second tab during a download doesn't break it. The file completes in the first tab.
+11. After a reload, a complete file can be saved and removed, also with a record written before #12. A partial file without a partial record is gone and the note says so.
+12. Opening a second tab during a download doesn't break it. The second tab shows "In another tab" without a button, then "Complete" when the first has finished, or "Interrupted" when it is closed.
 13. "Forget token" and a `401` during a download leave it running, and the "Downloads" section visible. The token is in no stored file, record or address.
 14. A new search during a download doesn't stop it.
 15. With the keyboard only, one can download, reach the entry, save, remove and dismiss. The focus is always visible and never lost.
-16. Each change of state is written once in `downloads-status`.
+16. Each change of state is written once in `downloads-status`, except the repeated ones of automatic attempts.
 17. With a name of 400 characters, entries, notice and dialog cause no sideways scrolling at 320px wide, in light and dark.
 18. The console shows no content security policy violation during a save.
+19. A transfer cut in the middle shows "Will resume", then continues without a click from the number of bytes stored. The saved file is identical to the one of the fake bot.
+20. With a daemon that stays away, there are 5 attempts after the waits of the table, then "Stopped after 5 attempts." and no other request. "Resume" works once it is back.
+21. Each cause marked "no" ends the attempts at once. "Stop trying" too, and no request follows.
+22. After a page closed during a download, the entry is "Interrupted" with the stored and total sizes, and no request is sent. "Resume" completes the file, identical to the one of the bot, also when its last 8 MiB were overwritten with zeros.
+23. With a bot that does not continue, the entry shows "Not continued" and the partial file has the same bytes as before. "Keep" changes nothing. "Start again", confirmed, completes the file. If the bot is offline at that moment, the partial file is still there.
+24. With a pack that offers another name, or the same name and another size, the entry shows "Another file", and the partial file has the same bytes as before.
+25. With a `quota` that has room for the missing bytes but not for the whole file, "Resume" works. With less, it shows the message and nothing is asked.
+26. Two tabs that show the same "Interrupted" entry: "Resume" in both gives one request, and "In another tab" in the second. "Remove", confirmed in the second, deletes nothing.
+27. "Remove from browser" on a partial file, confirmed, leaves no data and no record.
+28. After "Forget token" during a wait, no request is sent without a token, and the partial file stays.
+29. "Download" on a new result of an interrupted pack with the same file name resumes it, and leaves one entry.
 
-These run in Chromium. Try checks 2, 3, 7 and 11 by hand in Firefox and Safari, and 15 and 16 with a screen reader.
+These run in Chromium. Checks 20 and 21 need a controlled clock. Try checks 2, 3, 7, 11 and 22 by hand in Firefox and Safari, and 15, 16 and 19 with a screen reader.
 
 ## Affected surfaces
 
-`index.html`, `page.css`, `page.js`, the new `download.js` and the browser tests. The daemon serves `download.js` and adds `trusted-types download` to its policy. `size` in `page.js` always adds "about": entries need it without. `README.md` ("Downloading", "Not supported", "From another machine" for the HTTPS need) and the "Browser storage" entry of `CONTEXT.md`, which now keeps a complete file until the user removes it, must follow.
+For #12: `index.html` (ids on what changes in the dialog), `page.js`, `download.js` and the browser tests. `page.css` needs nothing new.
+
+### Daemon API
+
+To resume, the page sends `GET /api/download` with `Range: bytes=N-` and two query parameters: `name`, the `filename*` of the `Content-Disposition` of the first answer, and `size`, the exact size. The whole answer, with the agreement of the bot, must come within the 180 seconds that the page waits.
+
+| Request or case | Answer |
+| --- | --- |
+| No `Range`, or `bytes=0-` | `200`, the whole file |
+| `Range` without `name` and `size`, or of another form | `Range` ignored: `200`, the whole file |
+| Only one of `name` and `size`, one of them empty or malformed, or a `size` of 0 | `400` `invalid_pack` |
+| `N` above `size` | `400` `invalid_pack` |
+| `N` equal to `size` | `416` `invalid_range` with `Content-Range: bytes */size`. Nothing is asked of the bot |
+| The offer has another name or size | `409` `other_file`. The bot is not asked to resume, and the daemon does not connect to it |
+| The bot does not agree | `502` `not_resumed` |
+| The bot agrees | `206` with `Content-Range: bytes N-(size-1)/size` and a `Content-Length` of `size - N` |
+
+These texts say that partial files are deleted, or that nothing resumes, and must follow: `README.md` ("Downloading in the page", "Downloading", "Errors", "Not supported"), the consequences of `docs/adr/0003-relay-downloads-to-the-browser.md`, and "Browser storage" in `CONTEXT.md`, where a partial file now stays too.
+
+If the story takes two pull requests, the daemon goes first. The page keeps its current behaviour until the second.
 
 ## Open questions
 
 None blocks the work. The defaults above apply unless the product manager prefers otherwise:
 
 1. **Does "Forget token" stop the running downloads?** Default: no, and the page says so. Once #11 has "Cancel", it can also offer to stop them.
-2. **Does "Forget token" remove the stored files?** Default: no, and the page says so. On a borrowed computer, the user has to remove them.
+2. **Does "Forget token" remove the stored files, complete or not?** Default: no, and the page says so. On a borrowed computer, the user has to remove them.
 3. **Refuse a file when the browser reports too little room, although the report can be wrong above 10 GiB?** Default: yes, as the story asks. A "Try anyway" button would be the alternative.
 4. **Is it enough that the browser, not the page, tells when a save is done?** Default: yes.
+5. **Do partial files expire?** Default: no. They stay listed until the user removes them, or the browser clears its storage.
+6. **Should an interrupted download resume by itself when the page opens again?** Default: no, the story says that the user can resume it.
