@@ -10,7 +10,10 @@ The user wants the file on their own disk, not on the server. The daemon passes 
 ## Consequences
 
 - The page must stay open during a download, and a slow browser slows the bot down. Some bots drop slow transfers.
-- The browser is the only one that knows how many bytes it has, so it gives the position to resume from.
+- The client is the only one that knows how many bytes it has, so it gives the position to resume from, with the name and exact size of its file. Without both, `Range` is ignored.
+- A bot can reuse a pack number, so the daemon compares the name and size with the offer before it asks the bot to resume or connects to it. Two files with the same name and size cannot be told apart.
+- `DCC RESUME` is sent with the literal name `file.ext`: iroffer matches on the port, so the offered name never goes back to IRC.
+- A resumed download is answered with `206`, and another file with `409`. `If-Range` does not fit: when it does not match, HTTP sends the whole new file, which would replace what the client has.
 - The browser limits how much a site can store. The page has to check there is enough room before starting.
 - A worker writes each download with a synchronous access handle, so that bytes are in the file as they arrive, which resuming needs. `createWritable()` only commits on close.
 - A file is complete once a record is written next to it, after the data is closed. A file without a valid record is partial and is deleted when the page opens. The worker holds a Web Lock on the file, so another tab does not delete a download that is running.

@@ -70,6 +70,10 @@ _Avoid_: Download, stream
 Continuing a download with a new transfer, from the bytes the browser already has.
 _Avoid_: Retry, restart
 
+**Position**:
+The number of bytes of a file the client already has, from which a resumed transfer continues.
+_Avoid_: Offset
+
 **Relay**:
 Passing the bytes of a transfer to the browser as they arrive, without keeping them on the server.
 _Avoid_: Proxy, cache

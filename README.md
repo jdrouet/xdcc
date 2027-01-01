@@ -187,7 +187,7 @@ A search has at most 200 characters and 20 words. Results are ordered by file na
 3. Check that the copy is complete, then choose "Remove from browser".
 
 - The page needs HTTPS, or `http://127.0.0.1` or `http://localhost`. Otherwise it can only search.
-- Keep the page open during a download. Closing or reloading it stops the download, and the partial file is deleted the next time the page opens. A download cannot be resumed.
+- Keep the page open during a download. Closing or reloading it stops the download, and the partial file is deleted the next time the page opens. The page cannot resume a download yet: only the [HTTP API](#resuming) can.
 - Complete files stay in the browser after a reload and after "Forget token", until you remove them. On a borrowed computer, remove them yourself. The browser may also delete them.
 - The page checks the room before it asks the bot, from what the browser reports. The report can be wrong. Safari before 17 reports nothing, so there the page cannot check before asking.
 - Firefox limits what a site may store, to at most 10 GiB unless you accept when it asks to store more. The private windows of Firefox and Safari cannot store files.
@@ -237,11 +237,11 @@ ssh -L 8080:127.0.0.1:8080 you@your-server
 | `bot` | Nickname of the bot, written as in the [index](#index) |
 | `number` | Pack number |
 
-All three are required, and the pack must be in the index. With `curl` 7.76 or later:
+All three are required, and the pack must be in the index. With `curl`:
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$(cat web.token)" |
-  curl -H @- --fail-with-body --output made-up.mkv --get \
+  curl -H @- --fail --dump-header made-up.headers --output made-up.mkv --get \
     --data-urlencode network=example \
     --data-urlencode bot=PackBot \
     --data-urlencode number=12 \
@@ -250,17 +250,51 @@ printf 'Authorization: Bearer %s\n' "$(cat web.token)" |
 
 Here `web.token` is a file that holds the token. The token is read from standard input, so it does not show in the list of processes.
 
-The response has the size that the bot announced in `Content-Length`. Its `Content-Disposition` has the file name from the bot's offer, made safe, or `pack-` and the number when nothing is left of that name. The offered file can differ from the search result if the bot has reused the pack number.
+The whole file is answered with `200`, and `Content-Length` has the size that the bot announced. Its `Content-Disposition` has the file name from the bot's offer, made safe, or `pack-` and the number when nothing is left of that name. The offered file can differ from the search result if the bot has reused the pack number.
 
-**A `curl` that fails means an incomplete file.** When a transfer fails, the daemon closes the connection before the announced size, and `curl` exits with an error, normally 18. Delete the file and ask again.
+**A `curl` that fails means there is no complete file.** When a transfer fails, the daemon closes the connection before the announced size, and `curl` exits with an error, normally 18. Keep the file and [resume](#resuming). An error before the file starts makes `curl` exit with 22 and print the status, see [Errors](#errors).
 
 The daemon holds back the last bytes until the bot closes the connection, or for 5 seconds. If the bot sends more than it announced in that time, the download fails. After that, the daemon closes the connection to the bot and counts the download as complete. It never relays more than the announced size, but it cannot tell whether a bot would have sent more later.
+
+### Resuming
+
+To get the rest of a file, send the same request with:
+
+- a `Range: bytes=N-` header, where `N` is the number of bytes you have,
+- `name`: the file name of the first answer, which is the `filename*` value of `Content-Disposition`, percent-decoded,
+- `size`: the `Content-Length` of the first, whole answer.
+
+The daemon answers `206` with `Content-Range`, and the bytes from `N`. It first checks that the bot still offers a file with that name and that exact size. Two files that have both in common cannot be told apart.
+
+With `bash`, after the command above failed during the transfer:
+
+```bash
+size=$(sed -n 's/^[Cc]ontent-[Ll]ength: *//p' made-up.headers | tr -d '\r')
+encoded=$(sed -n "s/.*filename\*=UTF-8''//p" made-up.headers | tr -d '\r')
+name=$(printf '%b' "${encoded//\%/\\x}")
+printf 'Authorization: Bearer %s\n' "$(cat web.token)" |
+  curl -H @- --fail -C - --output made-up.mkv --get \
+    --data-urlencode network=example \
+    --data-urlencode bot=PackBot \
+    --data-urlencode number=12 \
+    --data-urlencode "name=$name" \
+    --data-urlencode "size=$size" \
+    http://127.0.0.1:8080/api/download
+```
+
+`-C -` takes `N` from the size of `made-up.mkv`. If the transfer is cut again, run the `curl` command again.
+
+- The plain `filename` value differs from `filename*` when the name is not ASCII, and gets `other_file`. `curl -J` saves under that plain name.
+- Without `name` and `size`, the daemon ignores `Range` and sends the whole file. `curl` then stops and leaves your file as it is.
+- Do not resume with `--fail-with-body`: curl 8.14.1 then reports an error such as `other_file` as "Cannot resume", and hides the status.
+- The daemon ignores any other form of `Range`, and `bytes=0-` asks for the whole file.
 
 ### Limits
 
 - 8 downloads at once.
 - One at a time from each bot on a network.
 - The bot has 60 seconds to offer the file. This includes the time the request waits for its turn to be sent: requests and `JOIN` share the [same pace](#running).
+- To resume, the bot then has 20 seconds to agree.
 - Then 30 seconds to accept our connection, and 30 seconds to send the first byte.
 - A transfer is cut after 120 seconds without progress, whether the bot sends nothing or you read nothing.
 - Stopping the daemon cuts the running downloads after 2 seconds.
@@ -273,10 +307,12 @@ Before the file starts, an error is a JSON body such as `{"error":"bot_busy"}`. 
 
 | Status | `error` | When |
 | --- | --- | --- |
-| 400 | `invalid_pack` | `network`, `bot` or `number` is missing or malformed |
+| 400 | `invalid_pack` | `network`, `bot` or `number` is missing or malformed. Or only one of `name` and `size` is there, one is empty or malformed, `size` is 0, or `Range` starts after `size` |
 | 401 | `invalid_token` | The token is missing or wrong |
 | 404 | `unknown_pack` | The pack is not in the index |
 | 409 | `bot_busy` | A download from this bot is running, or a request was withdrawn less than 30 seconds ago |
+| 409 | `other_file` | The offer has another name or size than `name` and `size` |
+| 416 | `invalid_range` | `Range` starts at `size`: there is nothing left to send. `Content-Range` is `bytes */size` |
 | 500 | `internal` | The daemon cannot read the index. The log says why |
 | 502 | `bot_offline` | The bot is not on the network, quit, or has a name that cannot receive a private message |
 | 502 | `no_such_pack` | The bot says that the pack number is invalid |
@@ -285,6 +321,7 @@ Before the file starts, an error is a JSON body such as `{"error":"bot_busy"}`. 
 | 502 | `offer_refused` | The offer is malformed, passive, without a size, or uses a port below 1024 |
 | 502 | `address_refused` | The offer has a non-public address and the network does not set `allow_private_addresses` |
 | 502 | `transfer_failed` | The daemon cannot connect to the bot, or receives no first byte |
+| 502 | `not_resumed` | The bot did not agree to continue the file within 20 seconds, or from another position. `message`, if present, has the last thing the bot said |
 | 503 | `network_down` | The network is not configured, not connected or not logged in yet, or the connection was lost while asking |
 | 503 | `too_many_downloads` | 8 downloads are running. `max` gives the limit |
 | 503 | `unavailable` | The index is busy or too slow to answer. Try again |
@@ -304,7 +341,7 @@ Only public addresses are accepted. To try the daemon with a bot on your own mac
 
 ### Not supported
 
-- resuming a download (`Range` is ignored),
+- resuming a download in the web page,
 - waiting in the queue of a bot,
 - packs or bots that ask for a password,
 - passive offers, where the bot connects to the daemon,
