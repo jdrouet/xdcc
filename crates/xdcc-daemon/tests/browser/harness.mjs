@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer, request as forward } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,30 +22,37 @@ const DAEMON = resolve(
 export let base;
 let irc, daemon, dir, browser;
 let contexts = [];
+let fronts = [];
 export const problems = [];
 /** The bots a pack was asked of. */
 export const asked = [];
 const offers = new Map();
+/** The offers the daemon may ask to resume, by port. */
+const ports = new Map();
 const transfers = new Set();
 
 /**
  * Makes `bot` offer `name` to its next request. Resolves to the connection of the daemon,
- * whose `acked` is the last count it sent back.
+ * whose `acked` is the last count it sent back, and `position` where it wants the file from.
+ * A bot given `resume` accepts that position instead of the asked one: the daemon then never
+ * connects, and this resolves to the asked position.
  */
-export function offer(bot, name, length) {
+export function offer(bot, name, length, { resume } = {}) {
   return bounded(
-    new Promise((connected) => offers.set(bot, { name, length, connected })),
+    new Promise((connected) => offers.set(bot, { name, length, resume, position: 0, connected })),
     `the daemon to connect to ${bot}`,
   );
 }
 
 function sendFile(bot, send) {
-  const { name, length, connected } = offers.get(bot);
+  const offered = offers.get(bot);
+  const { name, length, connected } = offered;
   offers.delete(bot);
   const server = createServer((socket) => {
     server.close();
     transfers.add(socket);
     socket.acked = 0;
+    socket.position = offered.position;
     let rest = Buffer.alloc(0);
     socket.on("error", () => {});
     socket.on("data", (data) => {
@@ -55,10 +63,22 @@ function sendFile(bot, send) {
     });
     connected(socket);
   });
-  server.listen(0, "127.0.0.1", () =>
+  server.listen(0, "127.0.0.1", () => {
+    const { port } = server.address();
+    ports.set(port, Object.assign(offered, { server }));
     // 2130706433 is 127.0.0.1.
-    send(`:${bot}!b@host.example PRIVMSG finder :\u0001DCC SEND "${name}" 2130706433 ${server.address().port} ${length}\u0001`),
-  );
+    send(`:${bot}!b@host.example PRIVMSG finder :\u0001DCC SEND "${name}" 2130706433 ${port} ${length}\u0001`);
+  });
+}
+
+function accept(bot, port, position, send) {
+  const offered = ports.get(port);
+  offered.position = offered.resume ?? position;
+  send(`:${bot}!b@host.example PRIVMSG finder :\u0001DCC ACCEPT file.ext ${port} ${offered.position}\u0001`);
+  if (offered.position !== position) {
+    offered.server.close();
+    offered.connected(position);
+  }
 }
 
 export function bounded(promise, what, limit = LIMIT) {
@@ -81,6 +101,8 @@ function fakeIrc(announced) {
       if (command === "USER") send(":irc.example 001 finder :Welcome");
       if (command === "PING") send(`PONG ${argument}`);
       if (command === "QUIT") socket.end();
+      const resume = /^PRIVMSG (\S+) :\u0001DCC RESUME file\.ext (\d+) (\d+)\u0001$/.exec(line);
+      if (resume) accept(resume[1], Number(resume[2]), Number(resume[3]), send);
       if (command === "PRIVMSG" && line.includes(" :XDCC SEND #")) {
         asked.push(argument);
         if (offers.has(argument)) sendFile(argument, send);
@@ -109,16 +131,19 @@ function startDaemon(config) {
     stdio: ["ignore", "ignore", "pipe"],
   });
   let log = "";
+  let joined;
+  const ready = new Promise((found) => (joined = found));
   const address = new Promise((found, failed) => {
     createInterface({ input: child.stderr }).on("line", (line) => {
       log += `${line}\n`;
       const match = /web UI on (http:\/\/\S+)/.exec(line);
       if (match) found(match[1]);
+      if (line.includes(": joined ")) joined();
     });
     child.on("error", failed);
     child.on("exit", () => failed(new Error(`the daemon exited: ${log}`)));
   });
-  return { child, address };
+  return { child, address, ready };
 }
 
 async function stored() {
@@ -134,6 +159,52 @@ async function stored() {
 
 const killDaemon = () => daemon?.child.kill("SIGKILL");
 
+async function stopDaemon() {
+  const child = daemon?.child;
+  if (child && child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise((done) => child.once("exit", done));
+    child.kill("SIGTERM");
+    await bounded(exited, "the daemon to exit").catch(killDaemon);
+  }
+}
+
+async function runDaemon() {
+  daemon = startDaemon(join(dir, "xdcc.toml"));
+  base = await bounded(daemon.address, "the web address");
+}
+
+/** Stops the daemon and starts it again on the same files. Its address changes. */
+export async function restartDaemon() {
+  await stopDaemon();
+  await runDaemon();
+  await bounded(daemon.ready, "the daemon to join again");
+}
+
+/**
+ * A proxy to the daemon on an origin that stays when the daemon restarts. A test sets
+ * `download` to answer `/api/download` itself.
+ */
+export async function front() {
+  const proxy = { download: null };
+  const server = createHttpServer((request, response) => {
+    if (proxy.download && request.url.startsWith("/api/download")) return proxy.download(request, response);
+    const { method, headers } = request;
+    const upstream = forward(new URL(request.url, base), { method, headers }, (answer) => {
+      response.writeHead(answer.statusCode, answer.headers);
+      answer.pipe(response);
+      // A cut of the daemon cuts the client too.
+      answer.on("error", () => response.destroy());
+    });
+    upstream.on("error", () => response.destroy());
+    response.on("close", () => upstream.destroy());
+    request.pipe(upstream);
+  });
+  await new Promise((listening) => server.listen(0, "127.0.0.1", listening));
+  fronts.push(server);
+  proxy.url = `http://127.0.0.1:${server.address().port}`;
+  return proxy;
+}
+
 /** Gives the test file a daemon of its own that knows `packs`, by bot. */
 export function start({ packs }) {
   before(async () => {
@@ -142,9 +213,8 @@ export function start({ packs }) {
     irc = fakeIrc([...Object.entries(packs), ["MarkerBot", [["1M", "zz.marker"]]]]);
     await new Promise((listening) => irc.listen(0, "127.0.0.1", listening));
     dir = await mkdtemp(join(tmpdir(), "xdcc-browser-"));
-    const config = join(dir, "xdcc.toml");
     await writeFile(
-      config,
+      join(dir, "xdcc.toml"),
       `[web]
 listen = "127.0.0.1:0"
 token_env = "XDCC_BROWSER_TOKEN"
@@ -158,8 +228,7 @@ allow_private_addresses = true
 name = "#made-up"
 `,
     );
-    daemon = startDaemon(config);
-    base = await bounded(daemon.address, "the web address");
+    await runDaemon();
     await stored();
     browser = await chromium.launch({
       // A name that is not loopback, so the page is not a secure context there.
@@ -169,12 +238,7 @@ name = "#made-up"
 
   after(async () => {
     await browser?.close();
-    const child = daemon?.child;
-    if (child && child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise((done) => child.once("exit", done));
-      child.kill("SIGTERM");
-      await bounded(exited, "the daemon to exit").catch(killDaemon);
-    }
+    await stopDaemon();
     irc?.drop();
     if (dir) await rm(dir, { recursive: true, force: true });
   });
@@ -183,6 +247,11 @@ name = "#made-up"
   afterEach(async () => {
     await Promise.all(contexts.map((context) => context.close()));
     contexts = [];
+    for (const server of fronts) {
+      server.closeAllConnections();
+      server.close();
+    }
+    fronts = [];
     for (const socket of transfers) socket.destroy();
     transfers.clear();
     assert.deepEqual(problems.splice(0), []);

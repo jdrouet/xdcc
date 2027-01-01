@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { TOKEN, asked, base, bounded, enter, expectDialog, focused, json, offer, open, says, search, signedIn, start } from "./harness.mjs";
+import { TOKEN, asked, base, bounded, enter, expectDialog, focused, front, json, offer, open, restartDaemon, says, search, signedIn, start } from "./harness.mjs";
 
 // A bot gives one file at a time, and stays reserved after a failure: one per download.
 const FILES = {
@@ -31,6 +31,7 @@ const FILES = {
   KeysBot: "made up keys.bin",
   ShotBot: "made up shot.bin",
   LargeBot: "made up large.bin",
+  ResumeBot: "made up résumé.bin",
 };
 
 start({
@@ -1203,4 +1204,51 @@ test("a refused token closes the removal dialog and focuses the token", async ()
   await says(page, "#token-status", "The daemon no longer accepts this token. Enter it again.");
   assert.equal(await page.locator("#remove-dialog").isVisible(), false);
   assert.equal(await focused(page), "token");
+});
+
+test("the harness cuts a download and resumes it after the daemon restarted", async () => {
+  const proxy = await front();
+  const content = bytes(MIB);
+  const ask = (more, headers) =>
+    fetch(`${proxy.url}/api/download?${new URLSearchParams({ network: "example", bot: "ResumeBot", number: 1, ...more })}`, {
+      headers: { Authorization: `Bearer ${TOKEN}`, ...headers },
+      signal: AbortSignal.timeout(10_000),
+    });
+
+  let connected = offer("ResumeBot", FILES.ResumeBot, content.length);
+  const first = ask();
+  let socket = await connected;
+  socket.write(content.subarray(0, MIB / 2));
+  const answer = await first;
+  const name = decodeURIComponent(answer.headers.get("content-disposition").split("filename*=UTF-8''")[1]);
+  const size = answer.headers.get("content-length");
+  const reader = answer.body.getReader();
+  const kept = [];
+  for (let received = 0; received < MIB / 4; received += kept.at(-1).length) kept.push((await reader.read()).value);
+  socket.destroy();
+  await assert.rejects(async () => {
+    for (let read = await reader.read(); !read.done; read = await reader.read()) kept.push(read.value);
+  });
+  const position = Buffer.concat(kept).length;
+  const rest = () => ask({ name, size }, { Range: `bytes=${position}-` });
+
+  connected = offer("ResumeBot", FILES.ResumeBot, content.length, { resume: 0 });
+  const refused = await rest();
+  assert.equal(await connected, position);
+  assert.equal(refused.status, 502);
+  assert.deepEqual(await refused.json(), { error: "not_resumed" });
+
+  // It also frees the bot, reserved after the refusal.
+  await restartDaemon();
+
+  connected = offer("ResumeBot", FILES.ResumeBot, content.length);
+  const second = rest();
+  socket = await connected;
+  assert.equal(socket.position, position);
+  socket.end(content.subarray(position));
+  const resumed = await second;
+  assert.equal(resumed.status, 206);
+  kept.push(new Uint8Array(await resumed.arrayBuffer()));
+
+  assert.equal(sha256(Buffer.concat(kept)), sha256(content));
 });
