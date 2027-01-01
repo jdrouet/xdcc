@@ -15,4 +15,5 @@ The daemon needs little of the protocol: split lines, parse the prefix, command 
 ## Consequences
 
 - We own the parser and the handling of server quirks.
+- Asking for packs is ours too: the requests and withdrawals, their pacing, the `DCC SEND` offers and the refusals bots send in private.
 - Account login is ours too: SASL PLAIN, and `IDENTIFY` to NickServ for networks without SASL. The operator picks one per network, and the daemon never falls back from one to the other.

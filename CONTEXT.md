@@ -58,6 +58,10 @@ _Avoid_: Job, task
 A bot's reply to a request, saying how to fetch the file.
 _Avoid_: Send, response
 
+**Withdraw**:
+Telling a bot to forget a request for which no transfer is running.
+_Avoid_: Cancel, abort
+
 **Transfer**:
 One connection between a bot and the daemon that carries the bytes of a download. A download that is interrupted and resumed has several.
 _Avoid_: Download, stream

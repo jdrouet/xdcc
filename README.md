@@ -7,7 +7,7 @@ Tools to find files offered by bots on IRC and download them:
 - a daemon that stays connected to several IRC networks and channels, and indexes the announced packs in SQLite,
 - a web UI to search the index and download packs through the browser. The server keeps no copy of the files.
 
-So far the daemon connects to the configured networks, logs in to your accounts, joins the channels, stays there, indexes the announced packs and serves a [web page](#web-ui) to search them. It cannot download packs yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
+So far the daemon connects to the configured networks, logs in to your accounts, joins the channels, stays there, indexes the announced packs, serves a [web page](#web-ui) to search them and [downloads a pack](#downloading) through its HTTP API. The page has no download button yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
 
 ## Configuration
 
@@ -107,7 +107,7 @@ Not covered:
 
 ## Index
 
-The daemon indexes the packs that bots announce in the configured channels. It ignores private messages and notices. It recognises this line format:
+The daemon indexes the packs that bots announce in the configured channels. It indexes nothing from private messages and notices, and reads them only from a bot it [asked for a pack](#downloading). It recognises this line format:
 
 ```text
 #12   30x [ 45M] Made-up.File.tar
@@ -210,13 +210,96 @@ Then open `https://xdcc.example.net`. Caddy keeps no access log unless you add o
 ssh -L 8080:127.0.0.1:8080 you@your-server
 ```
 
+## Downloading
+
+`GET /api/download` asks a bot for one pack and relays the file as it arrives. The daemon keeps no copy. It needs the `[web]` table and the same token as the [web UI](#web-ui). The page cannot start a download yet.
+
+| Parameter | Value |
+| --- | --- |
+| `network` | Network name from the configuration |
+| `bot` | Nickname of the bot, written as in the [index](#index) |
+| `number` | Pack number |
+
+All three are required, and the pack must be in the index. With `curl` 7.76 or later:
+
+```sh
+printf 'Authorization: Bearer %s\n' "$(cat web.token)" |
+  curl -H @- --fail-with-body --output made-up.mkv --get \
+    --data-urlencode network=example \
+    --data-urlencode bot=PackBot \
+    --data-urlencode number=12 \
+    http://127.0.0.1:8080/api/download
+```
+
+Here `web.token` is a file that holds the token. The token is read from standard input, so it does not show in the list of processes.
+
+The response has the size that the bot announced in `Content-Length`. Its `Content-Disposition` has the file name from the bot's offer, made safe, or `pack-` and the number when nothing is left of that name. The offered file can differ from the search result if the bot has reused the pack number.
+
+**A `curl` that fails means an incomplete file.** When a transfer fails, the daemon closes the connection before the announced size, and `curl` exits with an error, normally 18. Delete the file and ask again.
+
+The daemon holds back the last bytes until the bot closes the connection, or for 5 seconds. If the bot sends more than it announced in that time, the download fails. After that, the daemon closes the connection to the bot and counts the download as complete. It never relays more than the announced size, but it cannot tell whether a bot would have sent more later.
+
+### Limits
+
+- 8 downloads at once.
+- One at a time from each bot on a network.
+- The bot has 60 seconds to offer the file. This includes the time the request waits for its turn to be sent: requests and `JOIN` share the [same pace](#running).
+- Then 30 seconds to accept our connection, and 30 seconds to send the first byte.
+- A transfer is cut after 120 seconds without progress, whether the bot sends nothing or you read nothing.
+- Stopping the daemon cuts the running downloads after 2 seconds.
+
+When you give up before the file arrives, or the daemon does, it tells the bot to forget the request (`XDCC REMOVE`, then `XDCC CANCEL`). It then refuses requests for that bot for 30 seconds with `bot_busy`, so that a late offer cannot answer the next request. A transfer that is already running is ended by closing its connection.
+
+### Errors
+
+Before the file starts, an error is a JSON body such as `{"error":"bot_busy"}`. Nothing in the body tells about a failure later on: the connection closes early.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| 400 | `invalid_pack` | `network`, `bot` or `number` is missing or malformed |
+| 401 | `invalid_token` | The token is missing or wrong |
+| 404 | `unknown_pack` | The pack is not in the index |
+| 409 | `bot_busy` | A download from this bot is running, or a request was withdrawn less than 30 seconds ago |
+| 500 | `internal` | The daemon cannot read the index. The log says why |
+| 502 | `bot_offline` | The bot is not on the network, quit, or has a name that cannot receive a private message |
+| 502 | `no_such_pack` | The bot says that the pack number is invalid |
+| 502 | `bot_queued` | The bot put the request in its queue. The daemon leaves the queue. `message` has the bot's answer |
+| 502 | `bot_refused` | The bot or the server refused. `message` has the answer |
+| 502 | `offer_refused` | The offer is malformed, passive, without a size, or uses a port below 1024 |
+| 502 | `address_refused` | The offer has a non-public address and the network does not set `allow_private_addresses` |
+| 502 | `transfer_failed` | The daemon cannot connect to the bot, or receives no first byte |
+| 503 | `network_down` | The network is not configured, not connected or not logged in yet, or the connection was lost while asking |
+| 503 | `too_many_downloads` | 8 downloads are running. `max` gives the limit |
+| 503 | `unavailable` | The index is busy or too slow to answer. Try again |
+| 504 | `bot_silent` | No offer within 60 seconds. `message`, if present, has the last thing the bot said |
+
+`message` is cut at 300 characters, without colour codes, and with your passwords and channel keys replaced.
+
+The daemon recognises the refusals of [iroffer-dinoex](https://github.com/dinoex/iroffer-dinoex) bots. A refusal worded differently ends as `bot_silent`, with the text in `message`.
+
+The log has `download complete` or `download failed` for each file that started.
+
+### Network access
+
+Besides the IRC ports, the daemon opens TCP connections to the address and port that each bot offers, on port 1024 or above. The firewall must allow them. Reaching a bot on an IPv6 address needs IPv6 on the machine, and in [Docker](#docker) IPv6 enabled for the container.
+
+Only public addresses are accepted. To try the daemon with a bot on your own machine or local network, set `allow_private_addresses = true` on that network. Ports below 1024 are refused all the same.
+
+### Not supported
+
+- resuming a download (`Range` is ignored),
+- waiting in the queue of a bot,
+- packs or bots that ask for a password,
+- passive offers, where the bot connects to the daemon,
+- a download button in the web page.
+
 ## Running
 
 ```sh
 cargo run --release -p xdcc-daemon -- xdcc.toml
 ```
 
-Logs go to stderr. Stop the daemon with Ctrl-C or `SIGTERM`: it sends `QUIT` and exits within a few seconds.
+Logs go to stderr. Stop the daemon with Ctrl-C or `SIGTERM`: it sends `QUIT`, cuts the running [downloads](#downloading) and exits within a few seconds.
 
 The daemon does not start if it cannot open the database. If storing a pack fails later, it logs `pack not stored` for that pack and keeps its connections. It does the same when 1024 packs are already waiting to be stored.
 
@@ -224,7 +307,7 @@ On stop, the daemon writes the waiting packs. It waits at most 2 seconds for the
 
 The daemon recovers on its own:
 
-- **Lost connection**: it reconnects after 10 seconds, doubling up to 10 minutes. The delay starts over once a connection has stayed registered for 10 minutes.
+- **Lost connection**: running downloads continue, as each has its own connection. It reconnects after 10 seconds, doubling up to 10 minutes. The delay starts over once a connection has stayed registered for 10 minutes.
 - **Refused login**: it disconnects and tries again after 10 minutes.
 - **Other login failure**, such as a server without SASL or a NickServ that does not answer: it disconnects and tries again with the same delays as for a lost connection. With an account configured, it never joins without the login, and it never falls back from SASL to NickServ.
 - **Silent server**: after 60 seconds without a line it sends `PING`, and reconnects if nothing arrives in the next 30 seconds.
@@ -232,7 +315,7 @@ The daemon recovers on its own:
 - **Refused or kicked from a channel**: it logs why and joins again after 30 seconds, doubling up to 1 hour. The delay starts over after 10 minutes in the channel. A `JOIN` without answer for 60 seconds counts as refused.
 - **Nickname taken**: it tries the first 8 characters of the nickname followed by `1` to `9`. Each new connection starts with the configured nickname again.
 
-It sends at most 4 `JOIN` at once, then one every 2 seconds.
+It sends at most 4 `JOIN` and pack requests at once, then one line every 2 seconds.
 
 ### Debian and Ubuntu
 
@@ -482,6 +565,8 @@ To test the Docker image, you need Docker with host networking:
 ```sh
 docker build -t xdcc . && cargo test -p xdcc-daemon --test it -- --ignored
 ```
+
+This also runs the test that relays more than 4 GiB over loopback.
 
 To build the Debian package from an archive, run `packaging/deb/build.sh <archive> <output.deb>` on Linux of the same architecture, with cargo-deb 3.8.0.
 
