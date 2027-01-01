@@ -2,8 +2,13 @@
 
 // Without a byte or an answer. The daemon needs less to answer.
 const STALL = 180_000;
+const FLUSH = 4 * 1024 * 1024;
+// After a crash, this much at the end of a file may never have been written.
+const REWIND = 8 * 1024 * 1024;
 // The codes of this worker, which an answer must not pass for.
-const OWN = ["401", "unreachable", "no_size", "cut", "full", "write", "no_room", "no_exact_room"];
+const OWN = ["401", "unreachable", "no_size", "cut", "full", "write", "no_room", "no_exact_room", "no_rest_room", "not_rest"];
+// What follows the identifier in the names of a download, the data first. Version 0.4.0 used "" and ".json".
+const SUFFIXES = ["", ".data", ".json", ".done", ".part", ".other"];
 
 function fileName(response, number) {
   const header = response.headers.get("Content-Disposition") ?? "";
@@ -30,95 +35,231 @@ async function freeRoom(reserved) {
   }
 }
 
-// Resolves to the last message, once the file has its record or is gone.
-async function download({ id, token, pack: { network, bot, number }, announced, reserved }) {
+// A record comes from the storage: check it like anything foreign.
+const isRecord = (record) =>
+  ["name", "network", "bot"].every((key) => typeof record?.[key] === "string" && record[key] !== "") &&
+  ["size", "number", "started"].every((key) => Number.isSafeInteger(record[key]) && record[key] >= 0);
+
+async function remove(directory, id, suffixes) {
+  for (const suffix of suffixes) {
+    await directory.removeEntry(id + suffix).catch((error) => {
+      if (error.name !== "NotFoundError") throw error;
+    });
+  }
+}
+
+// What is stored of a download, under its lock. Deletes what can be neither saved nor resumed.
+async function classify(directory, id) {
+  // Null when there is no such file. Any other failure is thrown, and nothing is deleted.
+  const read = async (suffix) => {
+    try {
+      return await (await directory.getFileHandle(id + suffix)).getFile();
+    } catch (error) {
+      if (error.name === "NotFoundError") return null;
+      throw error;
+    }
+  };
+  const readRecord = async (suffix) => {
+    const text = await (await read(suffix))?.text();
+    try {
+      const record = JSON.parse(text);
+      return isRecord(record) ? record : null;
+    } catch {
+      return null;
+    }
+  };
+  const data = await read(".data");
+  const done = await readRecord(".done");
+  if (done !== null && data?.size === done.size) {
+    await remove(directory, id, [".part", ".other"]).catch(() => {});
+    return { state: "complete", record: done, data: `${id}.data` };
+  }
+  const part = await readRecord(".part");
+  if (part !== null && data !== null && data.size <= part.size) {
+    return { state: "interrupted", record: part, stored: data.size, other: (await read(".other")) !== null };
+  }
+  const old = await read("");
+  const record = await readRecord(".json");
+  if (record !== null && old?.size === record.size) return { state: "complete", record, data: id };
+  await remove(directory, id, SUFFIXES).catch(() => {});
+  return { state: "absent", had: data !== null || old !== null };
+}
+
+// Resolves to the last message, once every file operation is over.
+async function download({ id, mode, token, pack, announced, reserved }, directory) {
   const started = Date.now();
-  const controller = new AbortController();
-  const wait = (promise) => {
-    const timer = setTimeout(() => controller.abort(), STALL);
-    return promise.finally(() => clearTimeout(timer));
-  };
-  let directory = null;
+  // There is a partial file to keep once this is set.
+  let record = null;
+  let stored = 0;
   let handle = null;
-  const fail = async (code, details) => {
-    // So the daemon stops the bot.
-    controller.abort();
+
+  const close = () => {
     handle?.close();
-    for (const name of [id, `${id}.json`]) {
-      await directory?.removeEntry(name).catch(() => {});
+    handle = null;
+  };
+  const writeRecord = async (suffix, value) => {
+    const file = await directory.getFileHandle(id + suffix, { create: true });
+    const out = await file.createSyncAccessHandle();
+    try {
+      out.truncate(0);
+      writeAll(out, new TextEncoder().encode(JSON.stringify(value)), 0);
+      out.flush();
+    } finally {
+      out.close();
     }
-    return { state: "failed", code, ...details };
+  };
+  const fail = async (failure) => {
+    if (record === null) {
+      close();
+      await remove(directory, id, [".data", ".part"]).catch(() => {});
+      return { state: "failed", ...failure };
+    }
+    stored = handle?.getSize() ?? stored;
+    close();
+    return { state: "interrupted", record, stored, ...failure };
   };
 
-  const left = await freeRoom(reserved);
-  // 0 means unknown.
-  if (announced > 0 && announced > left) return fail("no_room", { size: announced, free: left });
-  postMessage({ state: "waiting" });
+  // One request, and its bytes into the data file. Resolves to null once the file is whole, else to the failure.
+  const attempt = async (position) => {
+    const controller = new AbortController();
+    const wait = (promise) => {
+      const timer = setTimeout(() => controller.abort(), STALL);
+      return promise.finally(() => clearTimeout(timer));
+    };
+    try {
+      const { network, bot, number } = record ?? pack;
+      const parameters = new URLSearchParams({ network, bot, number, ...(record && { name: record.name, size: record.size }) });
+      const headers = { Authorization: `Bearer ${token}` };
+      if (position > 0) headers.Range = `bytes=${position}-`;
 
-  let response;
-  try {
-    const parameters = new URLSearchParams({ network, bot, number });
-    response = await wait(
-      fetch(`api/download?${parameters}`, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: controller.signal,
-      }),
-    );
-  } catch {
-    return fail("unreachable");
-  }
-  if (response.status !== 200) {
-    const body = await wait(response.json()).catch(() => null);
-    const theirs = OWN.includes(body?.error) ? undefined : body?.error;
-    const code = response.status === 401 ? "401" : theirs;
-    return fail(code, { message: body?.message, max: body?.max });
-  }
-  const length = response.headers.get("Content-Length") ?? "";
-  const size = Number(length);
-  if (!/^\d+$/.test(length) || !Number.isSafeInteger(size) || response.headers.has("Content-Encoding")) {
-    return fail("no_size");
-  }
-
-  const free = await freeRoom(0);
-  if (size > free) return fail("no_exact_room", { size, free });
-
-  try {
-    const name = fileName(response, number);
-    const root = await navigator.storage.getDirectory();
-    directory = await root.getDirectoryHandle("xdcc-downloads", { create: true });
-    const file = await directory.getFileHandle(id, { create: true });
-    handle = await file.createSyncAccessHandle();
-    postMessage({ state: "running", name, size });
-    const reader = response.body.getReader();
-    let written = 0;
-    let told = 0;
-    for (;;) {
-      const chunk = await wait(reader.read()).catch(() => null);
-      if (chunk === null) return fail("cut");
-      if (chunk.done) break;
-      writeAll(handle, chunk.value, written);
-      written += chunk.value.byteLength;
-      if (Date.now() - told >= 1000) {
-        told = Date.now();
-        postMessage({ state: "progress", written });
+      let response;
+      try {
+        response = await wait(fetch(`api/download?${parameters}`, { headers, signal: controller.signal }));
+      } catch {
+        return { code: "unreachable" };
       }
+      if (response.status !== 200 && response.status !== 206) {
+        const body = await wait(response.json()).catch(() => null);
+        const theirs = OWN.includes(body?.error) ? undefined : body?.error;
+        const code = response.status === 401 ? "401" : theirs;
+        return { code, message: body?.message, max: body?.max };
+      }
+      const length = response.headers.get("Content-Length") ?? "";
+      const sent = Number(length);
+      if (!/^\d+$/.test(length) || !Number.isSafeInteger(sent) || response.headers.has("Content-Encoding")) {
+        return { code: "no_size" };
+      }
+      const asked =
+        position > 0
+          ? response.status === 206 &&
+            response.headers.get("Content-Range") === `bytes ${position}-${record.size - 1}/${record.size}`
+          : response.status === 200;
+      if (!asked || (record !== null && sent !== record.size - position)) {
+        return { code: record === null ? undefined : "not_rest" };
+      }
+
+      if (record === null) {
+        const free = await freeRoom(0);
+        if (sent > free) return { code: "no_exact_room", size: sent, free };
+        await directory.getFileHandle(`${id}.data`, { create: true });
+        const first = { name: fileName(response, number), size: sent, network, bot, number, started };
+        // Before the first byte, so that whatever arrives can be resumed.
+        await writeRecord(".part", first);
+        record = first;
+      }
+      handle = await (await directory.getFileHandle(`${id}.data`)).createSyncAccessHandle();
+      handle.truncate(position);
+      stored = position;
+      postMessage({ state: "running", record, written: stored });
+
+      const reader = response.body.getReader();
+      let flushed = stored;
+      let told = 0;
+      let over = false;
+      for (;;) {
+        const chunk = await wait(reader.read()).catch(() => null);
+        if (chunk === null || chunk.done) break;
+        over = stored + chunk.value.byteLength > record.size;
+        if (over) break;
+        writeAll(handle, chunk.value, stored);
+        stored += chunk.value.byteLength;
+        if (stored - flushed >= FLUSH) {
+          handle.flush();
+          flushed = stored;
+        }
+        if (Date.now() - told >= 1000) {
+          told = Date.now();
+          postMessage({ state: "progress", written: stored });
+        }
+      }
+      handle.flush();
+      return !over && stored === record.size ? null : { code: "cut" };
+    } finally {
+      // So the daemon stops the bot.
+      controller.abort();
     }
-    if (written !== size) return fail("cut");
-    handle.flush();
-    handle.close();
-    // A file is complete once it has its record, so the data is closed first.
-    const record = { name, size, network, bot, number, started };
-    const recordFile = await directory.getFileHandle(`${id}.json`, { create: true });
-    handle = await recordFile.createSyncAccessHandle();
-    writeAll(handle, new TextEncoder().encode(JSON.stringify(record)), 0);
-    handle.flush();
-    handle.close();
-    return { state: "complete" };
+  };
+
+  const complete = async () => {
+    close();
+    try {
+      await writeRecord(".done", record);
+    } catch (error) {
+      await remove(directory, id, [".done"]).catch(() => {});
+      throw error;
+    }
+    await remove(directory, id, [".part", ".other"]).catch(() => {});
+    return { state: "complete", record, data: `${id}.data` };
+  };
+
+  try {
+    let position = 0;
+    if (mode === "resume") {
+      const found = await classify(directory, id);
+      if (found.state !== "interrupted" || found.other) return found;
+      ({ record, stored } = found);
+      position = Math.max(stored - REWIND, 0);
+      const missing = record.size - stored;
+      const free = await freeRoom(reserved);
+      if (missing > free) return await fail({ code: "no_rest_room", size: missing, free });
+    } else {
+      const free = await freeRoom(reserved);
+      // 0 means unknown.
+      if (announced > 0 && announced > free) return await fail({ code: "no_room", size: announced, free });
+    }
+    // A position equal to the size has nothing left to ask.
+    if (position !== record?.size) {
+      postMessage({ state: "waiting" });
+      const failure = await attempt(position);
+      if (failure !== null) return await fail(failure);
+    }
+    return await complete();
   } catch (error) {
-    return fail(error.name === "QuotaExceededError" ? "full" : "write");
+    return await fail({ code: error.name === "QuotaExceededError" ? "full" : "write" });
+  } finally {
+    close();
+  }
+}
+
+async function run(job) {
+  try {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads", { create: true });
+    if (job.mode === "new" || job.mode === "resume") return await download(job, directory);
+    const found = await classify(directory, job.id);
+    // A partial file that another tab completed meanwhile is not deleted.
+    if (job.mode === "list" || found.state === "absent" || (job.partial && found.state === "complete")) return found;
+    await remove(directory, job.id, SUFFIXES);
+    return { state: "removed" };
+  } catch {
+    return { state: "unreadable" };
   }
 }
 
 onmessage = async ({ data }) => {
-  postMessage(await navigator.locks.request(data.id, () => download(data)));
+  // Only the listing waits for another tab.
+  const options = { ifAvailable: data.mode !== "list" };
+  postMessage(
+    await navigator.locks.request(data.id, options, (lock) => (lock === null ? { state: "elsewhere" } : run(data))),
+  );
 };

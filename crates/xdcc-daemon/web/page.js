@@ -26,6 +26,7 @@ const downloadsTitle = byId("downloads-title");
 const downloadsStatus = byId("downloads-status");
 const showDownloads = byId("show-downloads");
 const removeDialog = byId("remove-dialog");
+const removeTitle = byId("remove-title");
 const removeText = byId("remove-text");
 const keepButton = byId("keep");
 const removeButton = byId("remove");
@@ -48,7 +49,9 @@ const workerScript =
 const STATES = {
   checking: "Checking the room in the browser.",
   waiting: "Asking the bot for the file. The answer can take 2 minutes. Keep this page open.",
-  running: "Downloading. Keep this page open: closing it stops the download, and the partial file is lost.",
+  asking: "Asking the bot to continue the file. The answer can take 2 minutes. Keep this page open.",
+  running:
+    "Downloading. Keep this page open: closing it stops the download. You can then resume it, if the bot can continue a file.",
   complete:
     "Complete. Save it to keep it: the browser may delete its copy. Saving needs the same room again on your disk.",
   asked:
@@ -57,16 +60,15 @@ const STATES = {
 };
 const CUT =
   "The connection closed before the end of the file. This page cannot know why: it can be the bot, the daemon or your connection. The logs of the daemon may say more.";
-const DELETED = "The partial file was deleted.";
 const UNKNOWN = "The daemon could not start the download. Try again. If it continues, check the logs of the daemon.";
 // A Map, as the code comes from outside.
 const FAILURES = new Map([
   ["invalid_pack", "The daemon cannot read this request. Search again and retry."],
-  ["401", "The daemon no longer accepts this token. Enter it again, then start the download again."],
+  ["401", "The daemon no longer accepts this token. Enter it again, then try again."],
   ["unknown_pack", "This pack is no longer in the index. Search again."],
   [
     "bot_busy",
-    "This bot is busy with another download, or a request to it was given up less than 30 seconds ago. Each bot sends one file at a time. Try again later.",
+    "This bot is busy. Each bot sends one file at a time, and it can take 2 minutes before the daemon sees that a download was cut. Try again in a few minutes.",
   ],
   ["bot_offline", "The bot is not on the network. Try again later, or choose another bot."],
   ["no_such_pack", "The bot says that this pack does not exist. Its list may have changed."],
@@ -86,9 +88,14 @@ const FAILURES = new Map([
     "no_size",
     "The size of the file is missing, so this page could not tell if it is complete. If the daemon is behind a proxy, turn off its compression for downloads.",
   ],
-  ["cut", `${CUT} ${DELETED}`],
-  ["full", `The browser storage is full. Remove stored files from the browser, or free some space on this disk. ${DELETED}`],
-  ["write", `The browser could not write the file. ${DELETED}`],
+  ["cut", CUT],
+  ["full", "The browser storage is full. Remove stored files from the browser, or free some space on this disk."],
+  ["write", "The browser could not write the file."],
+  [
+    "not_rest",
+    "The answer is not the rest of this file. If the daemon is behind a proxy, make it pass the Range header on.",
+  ],
+  ["no_token", "Resuming needs the token. Enter it, then try again."],
 ]);
 
 // Names come from bots: no invisible or direction-changing character reaches the page.
@@ -232,9 +239,12 @@ function item(pack) {
 
 const isOver = ({ state }) => state === "failed" || state === "gone";
 
+// An interrupted download with a reason is an error too.
+const isError = (download) => isOver(download) || (download.state === "interrupted" && download.reason);
+
 function write(lines, download) {
   lines.state.textContent = download?.text ?? "";
-  lines.state.classList.toggle("error", download !== null && isOver(download));
+  lines.state.classList.toggle("error", download !== null && isError(download));
   lines.answer.hidden = !download?.message;
   lines.said.textContent = download?.message ?? "";
 }
@@ -245,7 +255,7 @@ function warnBeforeLeaving(event) {
   event.returnValue = true;
 }
 
-const isBusy = ({ state }) => state === "checking" || state === "waiting" || state === "running";
+const isBusy = ({ state }) => ["checking", "waiting", "asking", "running"].includes(state);
 
 // Shows the state in the entry and in the result that started the download.
 function paint(download, state, text = STATES[state], message = "") {
@@ -257,10 +267,12 @@ function paint(download, state, text = STATES[state], message = "") {
   listen("beforeunload", warnBeforeLeaving);
   const { entry, result } = download;
   write(entry, download);
-  entry.save.hidden = entry.remove.hidden = state !== "complete" && state !== "asked";
+  entry.save.hidden = state !== "complete" && state !== "asked";
+  entry.remove.hidden = entry.save.hidden && state !== "interrupted";
+  entry.resume.hidden = state !== "interrupted" || download.other;
   entry.dismiss.hidden = !isOver(download);
   const name = clean(download.name);
-  for (const node of [entry.save, entry.remove, entry.dismiss]) label(node, name);
+  for (const node of [entry.save, entry.resume, entry.remove, entry.dismiss]) label(node, name);
   // The focused button is gone: stay on its entry.
   if (entry.node.contains(focused) && focused.hidden) entry.node.focus();
   if (changed) {
@@ -294,18 +306,37 @@ function forgetDownload(download) {
   downloadsNote.textContent = kept.size === 0 ? "No downloads in this browser." : "";
 }
 
-function fail(download, { code, message, max, size: bytes, free }) {
-  let text = FAILURES.get(code) ?? UNKNOWN;
+function reason({ code, max, size: bytes, free }) {
   if (code === "too_many_downloads") {
-    text = Number.isFinite(max)
+    return Number.isFinite(max)
       ? `The daemon already runs ${max} downloads, its limit. Wait until one ends.`
       : "The daemon already runs as many downloads as it can.";
-  } else if (code === "no_room") {
-    text = `Not enough room in the browser. This file needs about ${amount(bytes)}, and the browser reports about ${amount(free)} left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk.`;
-  } else if (code === "no_exact_room") {
-    text = `Not enough room in the browser. This file has ${amount(bytes)}, and the browser reports about ${amount(free)} left. The download was stopped. Remove stored files from the browser, or free some space on this disk.`;
   }
-  paint(download, "failed", text, typeof message === "string" ? clean(message) : "");
+  if (code === "no_room") {
+    return `Not enough room in the browser. This file needs about ${amount(bytes)}, and the browser reports about ${amount(free)} left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk.`;
+  }
+  if (code === "no_exact_room") {
+    return `Not enough room in the browser. This file has ${amount(bytes)}, and the browser reports about ${amount(free)} left. The download was stopped. Remove stored files from the browser, or free some space on this disk.`;
+  }
+  if (code === "no_rest_room") {
+    return `Not enough room in the browser. The rest of this file needs ${amount(bytes)}, and the browser reports about ${amount(free)} left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk.`;
+  }
+  return FAILURES.get(code) ?? UNKNOWN;
+}
+
+const said = ({ message }) => (typeof message === "string" ? clean(message) : "");
+
+function keptText({ written, size: bytes, other }) {
+  const resume = other ? "" : ' "Resume" continues the download.';
+  return `${amount(written)} of ${amount(bytes)} are kept in this browser.${resume}`;
+}
+
+// Without a failure, the partial file was found as it is.
+function interrupt(download, failure) {
+  download.reason = failure !== undefined;
+  const kept = keptText(download);
+  const text = download.reason ? `${reason(failure)} ${kept}` : kept;
+  paint(download, "interrupted", text, said(failure ?? {}));
 }
 
 // A stored name gets what safe_name does in the daemon before it names a file on the disk.
@@ -318,7 +349,7 @@ const safeName = (name) =>
 
 async function save(download) {
   try {
-    const handle = await (await directory).getFileHandle(download.id);
+    const handle = await (await directory).getFileHandle(download.data);
     const file = await handle.getFile();
     // Never a type the browser would open: the address belongs to the origin of the page.
     download.url ??= URL.createObjectURL(file.slice(0, file.size, "application/octet-stream"));
@@ -333,34 +364,47 @@ async function save(download) {
   paint(download, "asked");
 }
 
-async function removeStored(download) {
-  const { id } = download;
-  try {
-    const found = await directory;
-    await navigator.locks.request(id, async () => {
-      const file = await storedFile(found, id);
-      if (file !== null) await found.removeEntry(id);
-      await found.removeEntry(`${id}.json`).catch((error) => {
-        if (error.name !== "NotFoundError") throw error;
-      });
-      if (file === null) {
-        paint(download, "gone");
-      } else {
-        forgetDownload(download);
-      }
-    });
-  } catch {
-    paint(download, download.state, "The browser could not remove this file. Another tab may be using it. Try again.");
-  }
+// One worker for each thing done with the files of a download.
+function work(job, receive) {
+  const worker = new Worker(workerScript);
+  worker.onerror = () => {
+    worker.terminate();
+    receive({ state: "crashed" });
+  };
+  worker.onmessage = ({ data }) => {
+    if (!["waiting", "running", "progress"].includes(data.state)) worker.terminate();
+    receive(data);
+  };
+  worker.postMessage(job);
+}
+
+const REMOVAL_FAILED = "The browser could not remove this file. Another tab may be using it. Try again.";
+
+function removeStored(download) {
+  work({ mode: "remove", id: download.id, partial: download.state === "interrupted" }, (data) => {
+    if (data.state === "removed") {
+      forgetDownload(download);
+    } else if (data.state === "absent") {
+      paint(download, "gone");
+    } else if (data.state === "complete") {
+      finish(download, data);
+    } else {
+      download.reason = true;
+      paint(download, download.state, REMOVAL_FAILED);
+    }
+  });
 }
 
 function confirmRemoval(download) {
   const name = element("bdi", clean(download.name));
   name.dir = "ltr";
-  const bytes = download.size.toLocaleString("en-GB");
+  const partial = download.state === "interrupted";
+  removeTitle.textContent = partial ? "Remove this incomplete download?" : "Remove this file from the browser?";
   removeText.replaceChildren(
     name,
-    ` will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has ${bytes} bytes.`,
+    partial
+      ? ` is incomplete. The ${amount(download.written)} kept in this browser will be deleted. This cannot be undone.`
+      : ` will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has ${download.size.toLocaleString("en-GB")} bytes.`,
   );
   removeButton.onclick = () => {
     removeDialog.close();
@@ -376,6 +420,19 @@ function showExactSize(download, bytes) {
   download.entry.node.querySelector("dd").textContent = `${amount(bytes)} (${bytes.toLocaleString("en-GB")} bytes)`;
 }
 
+// The name and the size that the record of a download has.
+function describe(download, { name, size: bytes }) {
+  download.name = name;
+  download.entry.node.querySelector(".name bdi").textContent = clean(name);
+  showExactSize(download, bytes);
+}
+
+function finish(download, { record, data }) {
+  describe(download, record);
+  download.data = data;
+  paint(download, "complete");
+}
+
 // Adds the entry of `download`, the newest first.
 function addEntry(pack, download) {
   download.key = packKey(pack);
@@ -384,9 +441,10 @@ function addEntry(pack, download) {
   node.dataset.started = download.started;
   const entry = { node, ...stateLines() };
   entry.save = button("Save to disk", () => save(download));
+  entry.resume = button("Resume", () => resume(download));
   entry.remove = button("Remove from browser", () => confirmRemoval(download));
   entry.dismiss = button("Dismiss", () => forgetDownload(download));
-  node.append(entry.state, entry.answer, field(entry.save, entry.remove, entry.dismiss));
+  node.append(entry.state, entry.answer, field(entry.save, entry.resume, entry.remove, entry.dismiss));
   download.entry = entry;
   kept.add(download);
   const older = [...entries.children].find((other) => Number(other.dataset.started) < download.started);
@@ -397,7 +455,49 @@ function addEntry(pack, download) {
 
 // What the running downloads of this tab still have to write.
 const reservedRoom = () =>
-  [...kept].reduce((sum, { state, size: bytes, written }) => sum + (state === "running" ? bytes - written : 0), 0);
+  [...kept].reduce(
+    (sum, { state, size: bytes, written }) => sum + (state === "running" || state === "asking" ? bytes - written : 0),
+    0,
+  );
+
+// Follows a transfer, new or resumed, to its end.
+function follow(download, job) {
+  const resuming = job.mode === "resume";
+  work(job, (data) => {
+    if (data.state === "waiting") {
+      paint(download, resuming ? "asking" : "waiting");
+    } else if (data.state === "progress") {
+      download.written = data.written;
+    } else if (data.state === "running") {
+      download.written = data.written;
+      describe(download, data.record);
+      paint(download, "running");
+    } else if (data.state === "complete") {
+      finish(download, data);
+    } else if (data.state === "interrupted") {
+      describe(download, data.record);
+      download.written = data.stored;
+      download.other = data.other;
+      // Nothing failed when the files were only read again.
+      interrupt(download, "other" in data ? undefined : data);
+    } else if (data.state === "absent") {
+      paint(download, "gone");
+    } else if (data.state === "elsewhere") {
+      download.reason = true;
+      paint(download, "interrupted", "Another tab of this browser is downloading this file, or is about to.");
+    } else {
+      const failure = { code: data.state === "unreadable" ? "write" : data.code ?? "unreachable" };
+      if (data.state === "failed") {
+        paint(download, "failed", reason(data), said(data));
+      } else if (resuming || download.state === "running") {
+        interrupt(download, failure);
+      } else {
+        paint(download, "failed", reason(failure));
+      }
+    }
+    if (data.code === "401" && token === job.token) expired();
+  });
+}
 
 // The browser is asked once not to delete what it stores.
 let persisted = null;
@@ -413,111 +513,49 @@ function startDownload(pack, result) {
   paint(download, "checking");
   persisted ??= navigator.storage.persist().catch(() => {});
 
-  const bearer = token;
-  const worker = new Worker(workerScript);
-  worker.onerror = () => {
-    worker.terminate();
-    fail(download, { code: "unreachable" });
-  };
-  worker.onmessage = ({ data }) => {
-    if (data.state === "waiting") {
-      paint(download, "waiting");
-      return;
-    }
-    if (data.state === "progress") {
-      download.written = data.written;
-      return;
-    }
-    if (data.state === "running") {
-      download.written = 0;
-      download.name = data.name;
-      download.entry.node.querySelector(".name bdi").textContent = clean(data.name);
-      showExactSize(download, data.size);
-      paint(download, "running");
-      return;
-    }
-    worker.terminate();
-    if (data.state === "complete") {
-      paint(download, "complete");
-      return;
-    }
-    fail(download, data);
-    if (data.code === "401" && token === bearer) expired();
-  };
   const { network, bot, number } = pack;
-  worker.postMessage({
+  follow(download, {
+    mode: "new",
     id: download.id,
-    token: bearer,
+    token,
     pack: { network, bot, number },
     announced: pack.approximate_size,
     reserved: reservedRoom(),
   });
 }
 
-// The record of a complete file comes from the storage: check it like anything foreign.
-const isRecord = (record) =>
-  ["name", "network", "bot"].every((key) => typeof record?.[key] === "string" && record[key] !== "") &&
-  ["size", "number", "started"].every((key) => Number.isSafeInteger(record[key]) && record[key] >= 0);
-
-// Null when there is no such file. Any other failure is thrown.
-async function storedFile(directory, name) {
-  try {
-    return await (await directory.getFileHandle(name)).getFile();
-  } catch (error) {
-    if (error.name === "NotFoundError") return null;
-    throw error;
+function resume(download) {
+  if (token === null) {
+    interrupt(download, { code: "no_token" });
+    return;
   }
+  const job = { mode: "resume", id: download.id, token, reserved: reservedRoom() };
+  paint(download, "checking");
+  follow(download, job);
 }
 
-// The data of a stored download, and its record if the file is complete.
-async function inspect(directory, id) {
-  const file = await storedFile(directory, id);
-  const text = await (await storedFile(directory, `${id}.json`))?.text();
-  let record = null;
-  try {
-    record = JSON.parse(text);
-  } catch {
-    // Absent or malformed.
-  }
-  return { file, record: isRecord(record) && file?.size === record.size ? record : null };
-}
-
-function showStored(id, record) {
-  const { name, size: bytes, network, bot, number, started } = record;
-  // As if already complete: a file listed on opening is no change to announce.
-  const download = { id, name, started, result: {}, state: "complete", text: STATES.complete };
+function showStored(id, found) {
+  const { name, size: bytes, network, bot, number, started } = found.record;
+  const partial = found.state === "interrupted";
+  const download = { id, name, started, result: {}, data: found.data, other: found.other, written: found.stored };
+  // As if already shown: a file listed on opening is no change to announce.
+  download.state = found.state;
+  download.text = partial ? keptText({ ...download, size: bytes }) : STATES.complete;
   addEntry({ file_name: name, approximate_size: bytes, network, bot, number }, download);
   showExactSize(download, bytes);
-  paint(download, "complete");
+  paint(download, download.state, download.text);
 }
 
-// Lists a stored download, or deletes what is left of an abandoned one.
-async function restore(directory, id) {
-  const ours = () => [...kept].some((download) => download.id === id);
-  if (ours()) return;
-  try {
-    const { record } = await inspect(directory, id);
-    if (record !== null) {
-      showStored(id, record);
-      return;
+// Lists a stored download. Its worker waits for a tab that is still writing it.
+function listStored(id) {
+  work({ mode: "list", id }, (data) => {
+    if (data.state === "complete" || data.state === "interrupted") {
+      showStored(id, data);
+    } else if (data.had) {
+      downloadsNote.textContent = "Incomplete downloads that cannot be resumed were deleted.";
+      downloadsSection.hidden = false;
     }
-    // Queued: another tab, or the page before a reload, may still be writing it.
-    await navigator.locks.request(id, async () => {
-      const { file, record } = await inspect(directory, id);
-      if (record !== null) {
-        showStored(id, record);
-        return;
-      }
-      if (file !== null) {
-        await directory.removeEntry(id);
-        downloadsNote.textContent = "Incomplete downloads from an earlier visit were deleted.";
-        downloadsSection.hidden = false;
-      }
-      await directory.removeEntry(`${id}.json`).catch(() => {});
-    });
-  } catch {
-    // What cannot be read or removed stays as it is.
-  }
+  });
 }
 
 function heading() {
@@ -708,8 +746,8 @@ function noDownloads(why) {
   return null;
 }
 
-// The data of a download, or its record: crypto.randomUUID() names them.
-const OURS = /^([\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12})(\.json)?$/;
+// The files of a download: crypto.randomUUID() names them.
+const OURS = /^([\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12})(\.(json|data|part|done|other))?$/;
 
 async function openDownloads() {
   // First: an insecure context lacks the storage functions too.
@@ -731,7 +769,7 @@ async function openDownloads() {
       const id = OURS.exec(name)?.[1];
       if (id) ids.add(id);
     }
-    for (const id of ids) restore(found, id);
+    for (const id of ids) listStored(id);
     return found;
   } catch {
     return noDownloads(
@@ -763,7 +801,7 @@ forget.addEventListener("click", () => {
   showTokenView(
     kept.size === 0
       ? "Token forgotten in this tab."
-      : "Token forgotten in this tab. Running downloads continue, and files stay in this browser until you remove them.",
+      : "Token forgotten in this tab. Running downloads continue, but cannot resume without a token. Files, complete or not, stay in this browser until you remove them.",
   );
 });
 for (const input of [tokenInput, queryInput]) {
