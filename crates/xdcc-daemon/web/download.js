@@ -223,6 +223,8 @@ async function download({ id, mode, token, pack, announced, reserved }, director
           network,
           bot,
           number,
+          // The name in the result, which the daemon may have changed in `name`.
+          announced: record?.announced ?? pack?.announced,
           started: record?.started ?? started,
         };
         const file = await directory.getFileHandle(`${id}.data`, { create: true });

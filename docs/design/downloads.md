@@ -197,7 +197,7 @@ The page finds a file "Gone" when the user saves, resumes or removes it. Another
 
 Choosing "Download" for a pack whose entry has failed or is gone replaces that entry. For a complete one it starts another download, with its own file: the pack may have changed.
 
-Results of a new search don't know the entries. So "Download" first looks for an "Interrupted" or "Will resume" entry of the same network, bot, pack number and file name, the newest first. The name of an entry is that of the first answer: if the result has another one, it does not match. If there is one, "Download" resumes it at once, and the result follows that entry. For "Will resume", this ends the wait, and the request counts as the next automatic attempt. Otherwise it starts a new download. This avoids a second partial file of the same pack. "Not continued" and "Another file" are not looked for: there, "Download" gets the file of the pack as it is now, next to the partial one.
+Results of a new search don't know the entries. So "Download" first looks for an "Interrupted" or "Will resume" or "In another tab" entry of the same network, bot, pack number and file name, the newest first. The file name of the result matches the name of the entry, which the daemon may have cleaned, or the name that the first result announced, which the record keeps as `announced`. A record without `announced` matches by its name only. If there is one, "Download" resumes it at once, and the result follows that entry. For "Will resume", this ends the wait, the request counts as the next automatic attempt, and "Asking again" is announced. For "In another tab", nothing is asked: the focus goes to the entry. Otherwise it starts a new download. This avoids a second partial file of the same pack. "Not continued" and "Another file" are not looked for: there, "Download" gets the file of the pack as it is now, next to the partial one.
 
 ### Removing and starting again
 
@@ -333,7 +333,7 @@ They start when a transfer is cut after the file started, in a page that is stil
   | `<identifier>.done` | The record of a complete file |
   | `<identifier>.other` | Empty: the partial file must not be resumed |
 
-- Both records hold the name, exact size, network, bot, pack number and time of the start, in the format of #10. Neither holds the token. Two files, because a crash while rewriting a single one could lose a finished download.
+- Both records hold the name, exact size, network, bot, pack number and time of the start, in the format of #10. They can also hold `announced`, the file name of the result that started the download, which "Start again" keeps. Neither holds the token. Two files, because a crash while rewriting a single one could lose a finished download.
 - Version 0.4.0 stored the data in `<identifier>` and the record of a complete file in `<identifier>.json`. Such a complete file is still listed, saved and removed, and nothing is renamed. The cleanup of a 0.4.0 page doesn't look at the new names, so an old tab can't delete them. After a downgrade, the new files are invisible to 0.4.0.
 - The worker writes the partial record when the daemon first answers with the file, then flushes and closes it, before the first byte of data.
 - `<identifier>.other` is created on `other_file`. A file of its own, so that the partial record is not rewritten. If it can't be created, the entry shows "Another file" all the same, until the page closes.
@@ -395,7 +395,7 @@ Rules, because the file is hostile and a `blob:` address belongs to the origin o
 - Nothing else moves the focus. A download that ends, or a list that loads, never does. The one exception is the `401`, as for a search.
 - If the focused button disappears because the state changed, move the focus to the entry.
 - At each change of state, write "{name}: {text}" in `downloads-status`, with the message from IRC if there is one. It is the only live region: the `.state` texts are not, or everything would be said twice.
-- Automatic attempts would talk too much. Announce the first "Will resume", then "Running" once, then only the state where they stop or "Complete", also after later cuts. The text of the entry still changes each time.
+- Automatic attempts would talk too much. Announce the first "Will resume", then "Running" once, then only the state where they stop or "Complete", also after later cuts. A "Download" that ends a wait also announces "Asking again". The text of the entry still changes each time.
 - Buttons repeat in the lists, so each has an `aria-label` that starts with its visible text: "Download {name}", "Save to disk {name}", "Resume {name}". Update both together.
 - Tab order is the order of the page: header, view, entries. Everything works with Tab, Enter, Space, and Escape in the dialog.
 

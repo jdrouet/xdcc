@@ -39,6 +39,7 @@ const FILES = {
   RefuseBot: "made up refused.bin",
   ChangeBot: "made up changed.bin",
   ThriceBot: "made up thrice.bin",
+  OddBot: "made up odd: part?.bin",
 };
 
 start({
@@ -256,7 +257,7 @@ for (const [bot, words, content, persistent] of [
       return (await (await directory.getFileHandle(name)).getFile()).text();
     }, record);
     const { started, ...rest } = JSON.parse(text);
-    assert.deepEqual(rest, { name: FILES[bot], size: content.length, network: "example", bot, number: 1 });
+    assert.deepEqual(rest, { name: FILES[bot], announced: FILES[bot], size: content.length, network: "example", bot, number: 1 });
     assert.ok(started > 0 && !text.includes(TOKEN));
 
     const pages = page.context().pages().length;
@@ -2628,6 +2629,58 @@ test("the result button of a second tab asks nothing, also once the first tab is
   await says(second, ENTRY, KEPT);
   // The requests of both tabs are counted together.
   assert.equal(downloadRequests(first).length, 1);
+});
+
+test("Download resumes a file that the daemon named differently from its result", async () => {
+  const page = await found("made up odd");
+  const content = bytes(MIB);
+  let connected = offer("OddBot", FILES.OddBot, content.length);
+  await press(page, "Download");
+  const socket = await connected;
+  socket.write(content.subarray(0, MIB / 2));
+  await hasBytes(page, MIB / 2);
+  socket.destroy();
+  await stopTrying(page, "512 KB", "1 MB");
+  await says(page, "#entries .name", "made up odd_ part_.bin");
+  await page.reload();
+  await search(page, "made up odd");
+  await says(page, "#results-title", '1 pack for "made up odd"');
+
+  connected = offer("OddBot", FILES.OddBot, content.length);
+  await press(page, "Download");
+  (await connected).end(content);
+
+  await says(page, RESULT, COMPLETE);
+  assert.equal(await page.locator("#entries li").count(), 1);
+});
+
+test("Download on the result of a file that another tab has leads to its entry", async () => {
+  const first = await resultOf({});
+  await lock(first, id(1));
+  const second = await first.context().newPage();
+  await second.goto(base);
+  await enter(second, TOKEN);
+  await search(second, "made up tar");
+  await says(second, "#results-title", '1 pack for "made up tar"');
+  await says(second, ENTRY, ELSEWHERE);
+
+  await press(second, "Download");
+
+  await says(second, RESULT, ELSEWHERE);
+  assert.equal(await second.evaluate(() => document.activeElement.matches("#entries li")), true);
+  assert.equal(await second.locator("#entries li").count(), 1);
+  assert.deepEqual(downloadRequests(first), []);
+});
+
+test("ending a wait with Download on a result is announced", async () => {
+  const page = await downloading([10 * K, "hang"]);
+  await willResume(page, "10 KB", "100 KB", 1);
+  await search(page, "made up tar");
+  await says(page, "#results-title", '1 pack for "made up tar"');
+
+  await press(page, "Download");
+
+  await says(page, "#downloads-status", `${TAR}: ${ASKING}`);
 });
 
 /** How to bring the partial file of a page to each state, and the buttons its entry then has. */

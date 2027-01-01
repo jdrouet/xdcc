@@ -508,8 +508,9 @@ function showExactSize(download, bytes) {
 }
 
 // The name and the size that the record of a download has.
-function describe(download, { name, size: bytes }) {
+function describe(download, { name, announced, size: bytes }) {
   download.name = name;
+  download.announced = announced;
   download.entry.node.querySelector(".name bdi").textContent = clean(name);
   showExactSize(download, bytes);
 }
@@ -609,8 +610,10 @@ function startDownload(pack, result) {
   // A second partial file of the same pack would be of no use.
   const [earlier] = [...kept]
     .filter(
-      ({ key, name, state }) =>
-        key === packKey(pack) && name === pack.file_name && (state === "interrupted" || state === "retry"),
+      ({ key, name, announced, state }) =>
+        key === packKey(pack) &&
+        [name, announced].includes(pack.file_name) &&
+        ["interrupted", "retry", "elsewhere"].includes(state),
     )
     .sort((a, b) => b.started - a.started);
   if (earlier !== undefined) {
@@ -619,6 +622,11 @@ function startDownload(pack, result) {
     if (earlier.state === "retry") {
       earlier.worker.postMessage({ now: earlier.wait });
       paint(earlier, earlier.state, earlier.text, earlier.message);
+      // The "Asking again" that follows is not announced.
+      downloadsStatus.textContent = `${clean(earlier.name)}: ${STATES.asking}`;
+    } else if (earlier.state === "elsewhere") {
+      paint(earlier, earlier.state, earlier.text, earlier.message);
+      earlier.entry.node.focus();
     } else {
       transfer(earlier, "resume");
     }
@@ -636,7 +644,7 @@ function startDownload(pack, result) {
     mode: "new",
     id: download.id,
     token,
-    pack: { network, bot, number },
+    pack: { network, bot, number, announced: pack.file_name },
     announced: pack.approximate_size,
     reserved: reservedRoom(),
   });
@@ -654,8 +662,8 @@ function transfer(download, mode) {
 }
 
 function showStored(id, { state, record, data, other, stored }) {
-  const { name, size: bytes, network, bot, number, started } = record;
-  const download = { id, name, started, result: {}, data, other, written: stored };
+  const { name, announced, size: bytes, network, bot, number, started } = record;
+  const download = { id, name, announced, started, result: {}, data, other, written: stored };
   // As if already shown: a file listed on opening is no change to announce.
   download.state = other ? "other_file" : state;
   download.text = isPartial(download) ? partialText(download.state, { ...download, size: bytes }) : STATES[state];
