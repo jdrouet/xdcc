@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { TOKEN, base, bounded, enter, json, offer, open, says, search, signedIn, start } from "./harness.mjs";
+import { TOKEN, asked, base, bounded, enter, json, offer, open, says, search, signedIn, start } from "./harness.mjs";
 
 // A bot gives one file at a time, and stays reserved after a failure: one per download.
 const FILES = {
@@ -22,6 +22,9 @@ const FILES = {
   AbandonBot: "made up abandoned.bin",
   TabsBot: "made up tabs.bin",
   RemoveBot: "made up remove.bin",
+  RoomBot: "made up room.bin",
+  ExactBot: "made up exact.bin",
+  HoldBot: "made up hold.bin",
 };
 
 start({
@@ -115,6 +118,18 @@ const NO_SIZE =
 const RESULT = "#packs .state";
 const ENTRY = "#entries li:first-child .state";
 const press = (page, name) => page.getByRole("button", { name, exact: true }).click();
+
+/** As a real bot does, it goes on: the daemon sees that the page gave up when it next writes. */
+function keepSending(socket, length) {
+  let sent = 0;
+  const send = () => {
+    while (sent < length && !socket.destroyed) {
+      sent += MIB;
+      if (!socket.write(bytes(MIB))) return void socket.once("drain", send);
+    }
+  };
+  send();
+}
 
 /** Signs in and finds the pack of `words`. */
 async function found(words, options) {
@@ -334,15 +349,7 @@ test("a full storage ends the download and stops the bot", async () => {
   // The daemon may reset it, which `once` would take for a failure.
   const closed = new Promise((done) => socket.once("close", done));
 
-  // As a real bot does, it goes on sending: the daemon sees that the page gave up when it next writes.
-  let sent = MIB;
-  const send = () => {
-    while (sent < length / 2 && !socket.destroyed) {
-      sent += MIB;
-      if (!socket.write(bytes(MIB))) return void socket.once("drain", send);
-    }
-  };
-  send();
+  keepSending(socket, length / 2);
 
   await says(
     page,
@@ -384,7 +391,7 @@ test("each failure has its text", async () => {
     refusal(502, "made_up_code", UNKNOWN),
     refusal(502, "constructor", UNKNOWN),
     // Codes the page has for what it sees itself.
-    ...["401", "unreachable", "no_size", "cut", "full", "write"].map((code) => refusal(502, code, UNKNOWN)),
+    ...["401", "unreachable", "no_size", "cut", "full", "write", "no_room", "no_exact_room"].map((code) => refusal(502, code, UNKNOWN)),
     [(route) => route.fulfill({ status: 502, contentType: "text/html", body: "<h1>Bad gateway</h1>" }), UNKNOWN],
     [(route) => route.abort(), UNREACHABLE],
     [(route) => route.fulfill({ status: 200, headers: { "Content-Encoding": "identity" }, body: "abc" }), NO_SIZE],
@@ -666,4 +673,150 @@ test("a file the browser cannot delete keeps its entry", async () => {
   await says(page, ENTRY, "The browser could not remove this file. Another tab may be using it. Try again.");
   assert.equal((await storedNames(page)).length, 2);
   await page.getByRole("button", { name: "Remove from browser" }).waitFor();
+});
+
+// The data is closed by then: nothing of it may stay without its record.
+test("a record that cannot be written leaves no file", async () => {
+  const page = await found("made up file");
+  await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: "abc" }));
+  const full = `The browser storage is full. Remove stored files from the browser, or free some space on this disk. ${DELETED}`;
+  const quota = `throw new DOMException("no", "QuotaExceededError");`;
+  for (const [method, condition] of [
+    // The record has no handle yet.
+    ["FileSystemFileHandle.prototype.createSyncAccessHandle", `this.name.endsWith(".json")`],
+    ["FileSystemSyncAccessHandle.prototype.write", `new TextDecoder().decode(given[0]).startsWith("{")`],
+  ]) {
+    await inWorker(
+      page,
+      `const real = ${method};
+      ${method} = function (...given) {
+        if (${condition}) ${quota}
+        return real.apply(this, given);
+      };`,
+    );
+    await press(page, "Download");
+    await says(page, ENTRY, full);
+    assert.deepEqual(await files(page), {});
+    await page.unroute("**/download.js");
+  }
+});
+
+/** The browser reports `free` bytes of room to the workers made from now on. */
+const room = (page, free) =>
+  inWorker(page, `StorageManager.prototype.estimate = async () => ({ quota: ${free}, usage: 0 });`);
+const downloadRequests = (page) => page.requests.filter((url) => url.includes("/api/download"));
+const noRoom = (size, free) =>
+  `Not enough room in the browser. This file needs about ${size}, and the browser reports about ${free} left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk.`;
+
+test("a file that does not fit is not asked of the bot", async () => {
+  const page = await found("made up room");
+  await room(page, 1000);
+
+  await press(page, "Download");
+
+  await says(page, ENTRY, noRoom("1 MB", "1 KB"));
+  await says(page, RESULT, noRoom("1 MB", "1 KB"));
+  assert.deepEqual(downloadRequests(page), []);
+  assert.ok(!asked.includes("RoomBot"));
+  assert.deepEqual(await files(page), {});
+});
+
+test("a larger exact size stops the bot", async () => {
+  const page = await found("made up exact");
+  await room(page, 2 * MIB);
+  const length = 8 * MIB;
+  const connected = offer("ExactBot", FILES.ExactBot, length);
+  await press(page, "Download");
+  const socket = await connected;
+  const closed = new Promise((done) => socket.once("close", done));
+
+  keepSending(socket, length / 2);
+
+  await says(
+    page,
+    ENTRY,
+    `Not enough room in the browser. This file has 8 MB, and the browser reports about 2 MB left. The download was stopped. Remove stored files from the browser, or free some space on this disk.`,
+  );
+  await bounded(closed, "the bot connection to close");
+  assert.equal(downloadRequests(page).length, 1);
+  assert.deepEqual(await files(page), {});
+});
+
+test("what a running download still has to write is not free", async () => {
+  const page = await signedIn();
+  await page.addInitScript(() => {
+    window.Worker = class extends Worker {
+      constructor(url) {
+        super(url);
+        this.addEventListener("message", ({ data }) => (window.written = data.written ?? window.written));
+      }
+    };
+  });
+  await page.reload();
+  await search(page, "made up hold");
+  await says(page, "#results-title", '1 pack for "made up hold"');
+  // Each write is then a second after the last one, so each is reported.
+  await inWorker(page, `let now = 0; Date.now = () => (now += 1000);`);
+  const connected = offer("HoldBot", FILES.HoldBot, 4 * MIB);
+  await press(page, "Download");
+  const socket = await connected;
+  socket.write(bytes(1000));
+  await says(page, ENTRY, RUNNING);
+  await page.unrouteAll();
+  await room(page, 2 * MIB);
+
+  await search(page, "made up room");
+  await says(page, "#results-title", '1 pack for "made up room"');
+  await press(page, "Download");
+  await says(page, ENTRY, noRoom("1 MB", "0 KB"));
+
+  socket.write(bytes(3 * MIB));
+  await page.waitForFunction((least) => window.written >= least, 3 * MIB);
+  await page.route("**/api/download*", () => {});
+  await press(page, "Download");
+  await says(page, ENTRY, WAITING);
+});
+
+test("the room is checked only when it can be, and the browser is asked once to keep the files", async () => {
+  const page = await found("made up file");
+  await page.evaluate(() => {
+    window.persisted = 0;
+    StorageManager.prototype.persist = async () => (window.persisted += 1) > 0;
+  });
+  await inWorker(page, `StorageManager.prototype.estimate = () => new Promise(() => {});`);
+  await press(page, "Download");
+  await says(page, ENTRY, "Checking the room in the browser.");
+  await says(page, RESULT, "Checking the room in the browser.");
+  await page.getByRole("button", { name: "Show in Downloads" }).waitFor();
+
+  await page.unrouteAll();
+  await inWorker(page, `StorageManager.prototype.estimate = async () => { throw new Error("no estimate"); };`);
+  await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: "abc" }));
+  await search(page, "made up file");
+  await says(page, "#results-title", '1 pack for "made up file"');
+  await press(page, "Download");
+
+  await says(page, ENTRY, COMPLETE);
+  assert.equal(await page.evaluate(() => window.persisted), 1);
+});
+
+test("an unknown announced size is not refused before asking", async () => {
+  const page = await signedIn();
+  await page.route("**/api/packs**", (route) =>
+    json(route, 200, {
+      packs: [{ network: "example", bot: "ExampleBot", number: 1, file_name: "sizeless", approximate_size: 0, last_seen: 0 }],
+      next: null,
+    }),
+  );
+  await search(page, "sizeless");
+  await room(page, 0);
+  await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: "abc" }));
+
+  await press(page, "Download");
+
+  await says(
+    page,
+    ENTRY,
+    `Not enough room in the browser. This file has 0 KB, and the browser reports about 0 KB left. The download was stopped. Remove stored files from the browser, or free some space on this disk.`,
+  );
 });

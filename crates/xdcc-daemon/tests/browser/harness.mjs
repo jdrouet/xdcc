@@ -22,6 +22,8 @@ export let base;
 let irc, daemon, dir, browser;
 let contexts = [];
 export const problems = [];
+/** The bots a pack was asked of. */
+export const asked = [];
 const offers = new Map();
 const transfers = new Set();
 
@@ -79,8 +81,9 @@ function fakeIrc(announced) {
       if (command === "USER") send(":irc.example 001 finder :Welcome");
       if (command === "PING") send(`PONG ${argument}`);
       if (command === "QUIT") socket.end();
-      if (command === "PRIVMSG" && offers.has(argument) && line.includes(" :XDCC SEND #")) {
-        sendFile(argument, send);
+      if (command === "PRIVMSG" && line.includes(" :XDCC SEND #")) {
+        asked.push(argument);
+        if (offers.has(argument)) sendFile(argument, send);
       }
       if (command === "JOIN") {
         send(":finder!f@host.example JOIN #made-up");
@@ -238,7 +241,7 @@ export async function search(page, words) {
 
 export async function says(page, selector, text) {
   await page
-    .waitForFunction(([s, t]) => document.querySelector(s).textContent === t, [selector, text])
+    .waitForFunction(([s, t]) => document.querySelector(s)?.textContent === t, [selector, text])
     .catch(async () => assert.equal(await page.textContent(selector), text));
 }
 

@@ -43,6 +43,7 @@ const workerScript =
   "download.js";
 
 const STATES = {
+  checking: "Checking the room in the browser.",
   waiting: "Asking the bot for the file. The answer can take 2 minutes. Keep this page open.",
   running: "Downloading. Keep this page open: closing it stops the download, and the partial file is lost.",
   complete:
@@ -254,12 +255,16 @@ function forgetDownload(download) {
   downloadsNote.textContent = kept.size === 0 ? "No downloads in this browser." : "";
 }
 
-function fail(download, { code, message, max }) {
+function fail(download, { code, message, max, size: bytes, free }) {
   let text = FAILURES.get(code) ?? UNKNOWN;
   if (code === "too_many_downloads") {
     text = Number.isFinite(max)
       ? `The daemon already runs ${max} downloads, its limit. Wait until one ends.`
       : "The daemon already runs as many downloads as it can.";
+  } else if (code === "no_room") {
+    text = `Not enough room in the browser. This file needs about ${amount(bytes)}, and the browser reports about ${amount(free)} left. Nothing was asked of the bot. Remove stored files from the browser, or free some space on this disk.`;
+  } else if (code === "no_exact_room") {
+    text = `Not enough room in the browser. This file has ${amount(bytes)}, and the browser reports about ${amount(free)} left. The download was stopped. Remove stored files from the browser, or free some space on this disk.`;
   }
   paint(download, "failed", text, typeof message === "string" ? clean(message) : "");
 }
@@ -340,6 +345,13 @@ function addEntry(pack, download) {
   downloadsSection.hidden = false;
 }
 
+// What the running downloads of this tab still have to write.
+const reservedRoom = () =>
+  [...kept].reduce((sum, { state, size: bytes, written }) => sum + (state === "running" ? bytes - written : 0), 0);
+
+// The browser is asked once not to delete what it stores.
+let persisted = null;
+
 function startDownload(pack, result) {
   for (const old of kept) {
     if (old.key === packKey(pack) && isOver(old)) forgetDownload(old);
@@ -348,7 +360,8 @@ function startDownload(pack, result) {
   result.download = download;
   addEntry(pack, download);
   downloadsNote.textContent = "";
-  paint(download, "waiting");
+  paint(download, "checking");
+  persisted ??= navigator.storage.persist().catch(() => {});
 
   const bearer = token;
   const worker = new Worker(workerScript);
@@ -357,7 +370,16 @@ function startDownload(pack, result) {
     fail(download, { code: "unreachable" });
   };
   worker.onmessage = ({ data }) => {
+    if (data.state === "waiting") {
+      paint(download, "waiting");
+      return;
+    }
+    if (data.state === "progress") {
+      download.written = data.written;
+      return;
+    }
     if (data.state === "running") {
+      download.written = 0;
       download.name = data.name;
       download.entry.node.querySelector(".name bdi").textContent = clean(data.name);
       showExactSize(download, data.size);
@@ -373,7 +395,13 @@ function startDownload(pack, result) {
     if (data.code === "401" && token === bearer) expired();
   };
   const { network, bot, number } = pack;
-  worker.postMessage({ id: download.id, token: bearer, pack: { network, bot, number } });
+  worker.postMessage({
+    id: download.id,
+    token: bearer,
+    pack: { network, bot, number },
+    announced: pack.approximate_size,
+    reserved: reservedRoom(),
+  });
 }
 
 // The record of a complete file comes from the storage: check it like anything foreign.

@@ -179,11 +179,11 @@ Before the file starts:
 | No answer, or none in 180 seconds | "Cannot reach the daemon, or it stopped before answering. Check your connection and try again." |
 | `200` without a valid `Content-Length`, or with a `Content-Encoding` | "The size of the file is missing, so this page could not tell if it is complete. If the daemon is behind a proxy, turn off its compression for downloads." |
 
-Once the file has started. All end with "The partial file was deleted.":
+Once the daemon answers with the file. All end with "The partial file was deleted.", except the first, where no file exists yet:
 
 | Cause | Text |
 | --- | --- |
-| Not enough room, exact size | "Not enough room in the browser. This file has {size}, and the browser reports about {free} left." |
+| Not enough room, exact size | "Not enough room in the browser. This file has {size}, and the browser reports about {free} left. The download was stopped. Remove stored files from the browser, or free some space on this disk." |
 | Storage full while writing | "The browser storage is full. Remove stored files from the browser, or free some space on this disk." |
 | Other write error | "The browser could not write the file." |
 | Connection cut, another number of bytes than announced, or no byte for 180 seconds | "The connection closed before the end of the file. This page cannot know why: it can be the bot, the daemon or your connection. The logs of the daemon may say more." |
