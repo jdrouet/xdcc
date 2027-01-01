@@ -228,7 +228,7 @@ function item(pack) {
     // The second click of a double click.
     if (event.detail > 1) return;
     const { download } = result;
-    if (download === null || isOver(download)) {
+    if (download === null || offersDownload(download)) {
       startDownload(pack, result);
     } else {
       download.entry.node.focus();
@@ -241,8 +241,15 @@ function item(pack) {
 
 const isOver = ({ state }) => state === "failed" || state === "gone";
 
+// The states that have a partial file.
+const isPartial = ({ state }) => state === "interrupted" || state === "not_resumed" || state === "other_file";
+
+// "Download" on the result then starts a new download.
+const offersDownload = (download) => isOver(download) || download.state === "other_file";
+
 // An interrupted download with a reason is an error too.
-const isError = (download) => isOver(download) || (download.state === "interrupted" && download.reason);
+const isError = (download) =>
+  offersDownload(download) || download.state === "not_resumed" || (download.state === "interrupted" && download.reason);
 
 function write(lines, download) {
   lines.state.textContent = download?.text ?? "";
@@ -270,11 +277,12 @@ function paint(download, state, text = STATES[state], message = "") {
   const { entry, result } = download;
   write(entry, download);
   entry.save.hidden = state !== "complete" && state !== "asked";
-  entry.remove.hidden = entry.save.hidden && state !== "interrupted";
-  entry.resume.hidden = state !== "interrupted" || download.other;
+  entry.remove.hidden = entry.save.hidden && !isPartial(download);
+  entry.resume.hidden = state !== "interrupted" && state !== "not_resumed";
+  entry.again.hidden = state !== "not_resumed" && state !== "other_file";
   entry.dismiss.hidden = !isOver(download);
   const name = clean(download.name);
-  for (const node of [entry.save, entry.resume, entry.remove, entry.dismiss]) label(node, name);
+  for (const node of [entry.save, entry.resume, entry.again, entry.remove, entry.dismiss]) label(node, name);
   // The focused button is gone: stay on its entry.
   if (entry.node.contains(focused) && focused.hidden) entry.node.focus();
   if (changed) {
@@ -283,7 +291,7 @@ function paint(download, state, text = STATES[state], message = "") {
   }
   if (result.download === download) {
     write(result, download);
-    label(result.button, result.name, isOver(download) ? "Download" : "Show in Downloads");
+    label(result.button, result.name, offersDownload(download) ? "Download" : "Show in Downloads");
   }
 }
 
@@ -328,17 +336,26 @@ function reason({ code, max, size: bytes, free }) {
 
 const said = ({ message }) => (typeof message === "string" ? clean(message) : "");
 
-function keptText({ written, size: bytes, other }) {
-  const resume = other ? "" : ' "Resume" continues the download.';
-  return `${amount(written)} of ${amount(bytes)} are kept in this browser.${resume}`;
+// What a partial file is, by its state.
+function partialText(state, { written, size: bytes }) {
+  const kept = `${amount(written)} of ${amount(bytes)}`;
+  if (state === "not_resumed") {
+    return `The bot did not continue the file from where it stopped. It may not be able to. Wait 30 seconds, then choose "Resume" to ask once more, or "Start again" to download the whole file. ${kept} are kept until then.`;
+  }
+  if (state === "other_file") {
+    return `The bot now offers another file under this pack number. Nothing of it was added to yours. ${kept} of the first file are kept, but this page cannot complete them. Wait 30 seconds, then choose "Start again" to replace them with the new file, or remove them.`;
+  }
+  return `${kept} are kept in this browser. "Resume" continues the download.`;
 }
 
 // Without a failure, the partial file was found as it is.
 function interrupt(download, failure) {
-  download.reason = failure !== undefined;
-  const kept = keptText(download);
-  const text = download.reason ? `${reason(failure)} ${kept}` : kept;
-  paint(download, "interrupted", text, said(failure ?? {}));
+  const code = failure?.code;
+  const state = download.other ? "other_file" : code === "not_resumed" ? "not_resumed" : "interrupted";
+  // These two codes are said by the text of their state.
+  download.reason = failure !== undefined && code !== "other_file" && code !== "not_resumed";
+  const text = partialText(state, download);
+  paint(download, state, download.reason ? `${reason(failure)} ${text}` : text, said(failure ?? {}));
 }
 
 // A stored name gets what safe_name does in the daemon before it names a file on the disk.
@@ -397,7 +414,7 @@ function found(download, data) {
 }
 
 function removeStored(download) {
-  work({ mode: "remove", id: download.id, partial: download.state === "interrupted" }, (data) => {
+  work({ mode: "remove", id: download.id, partial: isPartial(download) }, (data) => {
     if (data.state === "removed") {
       forgetDownload(download);
     } else if (["complete", "interrupted", "absent", "elsewhere"].includes(data.state)) {
@@ -409,22 +426,63 @@ function removeStored(download) {
   });
 }
 
-function confirmRemoval(download) {
-  const name = element("bdi", clean(download.name));
-  name.dir = "ltr";
-  const partial = download.state === "interrupted";
-  removeTitle.textContent = partial ? "Remove this incomplete download?" : "Remove this file from the browser?";
-  removeText.replaceChildren(
-    name,
-    partial
-      ? ` is incomplete. The ${amount(download.written)} kept in this browser will be deleted. This cannot be undone.`
-      : ` will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has ${download.size.toLocaleString("en-GB")} bytes.`,
-  );
+// "Keep" has the focus. `action` runs on the other button.
+function ask(heading, text, choice, action) {
+  removeTitle.textContent = heading;
+  removeText.replaceChildren(...text);
+  removeButton.textContent = choice;
   removeButton.onclick = () => {
     removeDialog.close();
-    removeStored(download);
+    action();
   };
   removeDialog.showModal();
+}
+
+function fileNameText(download) {
+  const name = element("bdi", clean(download.name));
+  name.dir = "ltr";
+  return name;
+}
+
+function confirmRemoval(download) {
+  const partial = isPartial(download);
+  ask(
+    partial ? "Remove this incomplete download?" : "Remove this file from the browser?",
+    [
+      fileNameText(download),
+      partial
+        ? ` is incomplete. The ${amount(download.written)} kept in this browser will be deleted. This cannot be undone.`
+        : ` will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has ${download.size.toLocaleString("en-GB")} bytes.`,
+    ],
+    "Remove",
+    () => removeStored(download),
+  );
+}
+
+function confirmStartAgain(download) {
+  const name = fileNameText(download);
+  const stored = amount(download.written);
+  const [heading, text] =
+    download.state === "other_file"
+      ? [
+          "Download the new file instead?",
+          [
+            `The file that the bot now offers will be downloaded from the beginning. The ${stored} of `,
+            name,
+            " kept in this browser will be deleted when the bot sends it. This cannot be undone.",
+          ],
+        ]
+      : [
+          "Start this download again?",
+          [
+            name,
+            ` will be downloaded from the beginning. The ${stored} kept in this browser will be deleted when the bot sends the file. This cannot be undone.`,
+          ],
+        ];
+  ask(heading, text, "Start again", () => {
+    download.entry.node.focus();
+    transfer(download, "again");
+  });
 }
 
 const packKey = ({ network, bot, number }) => JSON.stringify([network, bot, number]);
@@ -455,10 +513,11 @@ function addEntry(pack, download) {
   node.dataset.started = download.started;
   const entry = { node, ...stateLines() };
   entry.save = button("Save to disk", () => save(download));
-  entry.resume = button("Resume", () => resume(download));
+  entry.resume = button("Resume", () => transfer(download, "resume"));
+  entry.again = button("Start again", () => confirmStartAgain(download));
   entry.remove = button("Remove from browser", () => confirmRemoval(download));
   entry.dismiss = button("Dismiss", () => forgetDownload(download));
-  node.append(entry.state, entry.answer, field(entry.save, entry.resume, entry.remove, entry.dismiss));
+  node.append(entry.state, entry.answer, field(entry.save, entry.resume, entry.again, entry.remove, entry.dismiss));
   download.entry = entry;
   kept.add(download);
   const older = [...entries.children].find((other) => Number(other.dataset.started) < download.started);
@@ -484,12 +543,15 @@ function follow(download, job) {
       download.written = data.written;
     } else if (data.state === "running") {
       download.written = data.written;
+      // The partial file is now of the file that arrives.
+      download.other = false;
       describe(download, data.record);
       paint(download, "running");
     } else if (data.state === "interrupted" && "code" in data) {
       describe(download, data.record);
       download.written = data.stored;
-      download.other = data.other;
+      // Kept without a mark on the disk until the page closes.
+      download.other ||= data.other;
       interrupt(download, data);
     } else if (["complete", "interrupted", "absent", "elsewhere"].includes(data.state)) {
       found(download, data);
@@ -497,7 +559,7 @@ function follow(download, job) {
       const failure = { code: data.state === "unreadable" ? "write" : data.code ?? "unreachable" };
       if (data.state === "failed") {
         paint(download, "failed", reason(data), said(data));
-      } else if (resuming || download.state === "running") {
+      } else if (job.mode !== "new" || download.state === "running") {
         interrupt(download, failure);
       } else {
         paint(download, "failed", reason(failure));
@@ -532,12 +594,13 @@ function startDownload(pack, result) {
   });
 }
 
-function resume(download) {
+// Resumes a partial file, or starts it again.
+function transfer(download, mode) {
   if (token === null) {
     interrupt(download, { code: "no_token" });
     return;
   }
-  const job = { mode: "resume", id: download.id, token, reserved: reservedRoom() };
+  const job = { mode, id: download.id, token, reserved: reservedRoom() };
   paint(download, "checking");
   follow(download, job);
 }
@@ -546,11 +609,11 @@ function showStored(id, { state, record, data, other, stored }) {
   const { name, size: bytes, network, bot, number, started } = record;
   const download = { id, name, started, result: {}, data, other, written: stored };
   // As if already shown: a file listed on opening is no change to announce.
-  download.state = state;
-  download.text = state === "interrupted" ? keptText({ ...download, size: bytes }) : STATES[state];
+  download.state = other ? "other_file" : state;
+  download.text = isPartial(download) ? partialText(download.state, { ...download, size: bytes }) : STATES[state];
   addEntry({ file_name: name, approximate_size: bytes, network, bot, number }, download);
   showExactSize(download, bytes);
-  paint(download, state, download.text);
+  paint(download, download.state, download.text);
   return download;
 }
 

@@ -36,6 +36,8 @@ const FILES = {
   TwiceBot: "made up twice é.bin",
   ClosedBot: "made up closed.bin",
   GoneTabBot: "made up gone tab.bin",
+  RefuseBot: "made up refused.bin",
+  ChangeBot: "made up changed.bin",
 };
 
 start({
@@ -139,6 +141,10 @@ const RESULT = "#packs .state";
 const ENTRY = "#entries li:first-child .state";
 // By its text: the accessible name goes on with the name of the file.
 const keptText = (stored, size) => `${stored} of ${size} are kept in this browser. "Resume" continues the download.`;
+const notContinued = (stored, size) =>
+  `The bot did not continue the file from where it stopped. It may not be able to. Wait 30 seconds, then choose "Resume" to ask once more, or "Start again" to download the whole file. ${stored} of ${size} are kept until then.`;
+const anotherFile = (stored, size) =>
+  `The bot now offers another file under this pack number. Nothing of it was added to yours. ${stored} of ${size} of the first file are kept, but this page cannot complete them. Wait 30 seconds, then choose "Start again" to replace them with the new file, or remove them.`;
 const control = (page, text) => page.locator("button:visible", { hasText: new RegExp(`^${text}$`) });
 const press = (page, text) => control(page, text).click();
 
@@ -1387,7 +1393,7 @@ test("each state of the storage on opening", async () => {
       ["empty-record.bin", full, ["Resume", "Remove from browser"]],
       ["half-record.bin", full, ["Resume", "Remove from browser"]],
       ["short.bin", keptText("1 KB", "2 KB"), ["Resume", "Remove from browser"]],
-      ["other.bin", "1 KB of 2 KB are kept in this browser.", ["Remove from browser"]],
+      ["other.bin", anotherFile("1 KB", "2 KB"), ["Start again", "Remove from browser"]],
       ["legacy.bin", COMPLETE, ["Save to disk", "Remove from browser"]],
     ],
   );
@@ -1507,8 +1513,6 @@ test("each failure of a resume keeps the partial file and says what is kept", as
   const unchanged = await files(page);
   const cases = [
     ...REFUSALS,
-    [(route) => json(route, 409, { error: "other_file" }), UNKNOWN],
-    [(route) => json(route, 502, { error: "not_resumed" }), UNKNOWN],
     [(route) => json(route, 416, { error: "invalid_range" }), UNKNOWN],
   ];
   for (const [answer, text] of cases) {
@@ -1814,4 +1818,288 @@ test("a partial file that changed since it was listed is read again", async () =
   await press(page, "Resume");
   await says(page, ENTRY, GONE);
   assert.deepEqual(await files(page), {});
+});
+
+/** The hash of each stored file, by name. */
+const hashes = (page) =>
+  page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads");
+    const all = {};
+    for await (const [name, handle] of directory.entries()) {
+      const digest = await crypto.subtle.digest("SHA-256", await (await handle.getFile()).arrayBuffer());
+      all[name] = new Uint8Array(digest).join();
+    }
+    return all;
+  });
+
+/** No worker still holds the lock of a download, or a handle of its data. */
+const released = (page) =>
+  page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads");
+    for await (const [name, handle] of directory.entries()) {
+      if (!name.endsWith(".data")) continue;
+      const free = await navigator.locks.request(name.slice(0, -5), { ifAvailable: true }, (lock) => lock !== null);
+      if (!free) throw new Error("the lock is held");
+      // It fails while a sync access handle is open.
+      await (await handle.createWritable({ keepExistingData: true })).abort();
+    }
+  });
+
+const buttons = (page) => page.locator("#entries li:first-child button:visible").allTextContents();
+
+/** A page on a front, with a download of `words` cut after `stored` bytes of `content`, shown as `kept`. */
+async function cut(words, bot, content, stored, kept) {
+  const proxy = await front();
+  const page = await open();
+  await page.goto(proxy.url);
+  await enter(page, TOKEN);
+  await search(page, words);
+  const connected = offer(bot, FILES[bot], content.length);
+  await press(page, "Download");
+  const socket = await connected;
+  socket.write(content.subarray(0, stored));
+  await hasBytes(page, stored);
+  socket.destroy();
+  await says(page, ENTRY, `${CUT} ${kept}`);
+  return page;
+}
+
+test("a bot that does not continue the file can be asked for the whole of it", async () => {
+  // Above 8 MiB, so that resuming asks for a position.
+  const content = bytes(10 * MIB);
+  const page = await cut("made up refused", "RefuseBot", content, 9 * MIB, keptText("9 MB", "10 MB"));
+  const before = await hashes(page);
+
+  const refused = offer("RefuseBot", FILES.RefuseBot, content.length, { resume: 0 });
+  await press(page, "Resume");
+  assert.equal(await refused, MIB);
+
+  await says(page, ENTRY, notContinued("9 MB", "10 MB"));
+  await says(page, RESULT, notContinued("9 MB", "10 MB"));
+  assert.deepEqual(await buttons(page), ["Resume", "Start again", "Remove from browser"]);
+  await control(page, "Show in Downloads").waitFor();
+  assert.deepEqual(await hashes(page), before);
+  await released(page);
+
+  await press(page, "Start again");
+  await says(page, "#remove-title", "Start this download again?");
+  await says(
+    page,
+    "#remove-text",
+    `${FILES.RefuseBot} will be downloaded from the beginning. The 9 MB kept in this browser will be deleted when the bot sends the file. This cannot be undone.`,
+  );
+  assert.equal(await focusedText(page), "Keep");
+  await press(page, "Keep");
+  assert.equal(await focusedText(page), "Start again");
+  await says(page, ENTRY, notContinued("9 MB", "10 MB"));
+  assert.deepEqual(await hashes(page), before);
+
+  // The bot is reserved after the refusal.
+  await restartDaemon();
+  const connected = offer("RefuseBot", FILES.RefuseBot, content.length);
+  await press(page, "Start again");
+  await dialog(page).getByRole("button", { name: "Start again" }).click();
+  assert.equal(await page.evaluate(() => document.activeElement.matches("#entries li")), true);
+  const socket = await connected;
+  assert.equal(socket.position, 0);
+  socket.end(content);
+
+  await says(page, ENTRY, COMPLETE);
+  assert.equal(sha256((await saved(page)).data), sha256(content));
+});
+
+test("a pack that offers another file is replaced only when the user starts again", async () => {
+  const page = await cut("made up changed", "ChangeBot", bytes(MIB), MIB / 2, keptText("512 KB", "1 MB"));
+  const before = await hashes(page);
+  const content = bytes(300_000, 7);
+
+  // The daemon never connects to this one.
+  offer("ChangeBot", "made up newer.bin", content.length).catch(() => {});
+  await press(page, "Resume");
+
+  const other = anotherFile("512 KB", "1 MB");
+  await says(page, ENTRY, other);
+  await says(page, RESULT, other);
+  await control(page, "Download").waitFor();
+  assert.deepEqual(await buttons(page), ["Start again", "Remove from browser"]);
+  const { [Object.keys(await hashes(page)).find((name) => name.endsWith(".other"))]: mark, ...rest } = await hashes(page);
+  assert.ok(mark);
+  assert.deepEqual(rest, before);
+  await released(page);
+
+  await restartDaemon();
+  const connected = offer("ChangeBot", "made up newer.bin", content.length);
+  await press(page, "Start again");
+  await says(page, "#remove-title", "Download the new file instead?");
+  await says(
+    page,
+    "#remove-text",
+    `The file that the bot now offers will be downloaded from the beginning. The 512 KB of ${FILES.ChangeBot} kept in this browser will be deleted when the bot sends it. This cannot be undone.`,
+  );
+  await dialog(page).getByRole("button", { name: "Start again" }).click();
+  (await connected).end(content);
+
+  await says(page, ENTRY, COMPLETE);
+  await says(page, "#entries .name", "made up newer.bin");
+  await says(page, "#entries dd", "293 KB (300,000 bytes)");
+  assert.deepEqual((await storedNames(page)).map((name) => name.slice(36)), [".data", ".done"]);
+  assert.equal(sha256((await saved(page)).data), sha256(content));
+});
+
+const startAgain = async (page) => {
+  await press(page, "Start again");
+  await dialog(page).getByRole("button", { name: "Start again" }).click();
+};
+
+test("starting again keeps the partial file until the new one arrives and fits", async () => {
+  const page = await interrupted();
+  const answers = async (answer) => {
+    await page.unrouteAll();
+    await page.route("**/api/download*", answer);
+  };
+  const offline = (route) => json(route, 502, { error: "bot_offline" });
+  const OFFLINE = "The bot is not on the network. Try again later, or choose another bot.";
+  await answers((route) => json(route, 409, { error: "other_file" }));
+  await press(page, "Resume");
+  const other = anotherFile("1 KB", "2 KB");
+  await says(page, ENTRY, other);
+  const before = await hashes(page);
+
+  // The mark stays after a reload.
+  await page.reload();
+  await says(page, ENTRY, other);
+  assert.deepEqual(await buttons(page), ["Start again", "Remove from browser"]);
+
+  let asked;
+  await answers((route) => {
+    asked = route.request();
+    return offline(route);
+  });
+  await startAgain(page);
+  await says(page, ENTRY, `${OFFLINE} ${other}`);
+  assert.equal(asked.headers().range, undefined);
+  assert.deepEqual([...new URL(asked.url()).searchParams.keys()], ["network", "bot", "number"]);
+  assert.deepEqual(await hashes(page), before);
+  await released(page);
+
+  // The bytes kept are room for the new file.
+  await page.unrouteAll();
+  await room(page, 1000);
+  await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: Buffer.alloc(4096) }));
+  await startAgain(page);
+  await says(
+    page,
+    ENTRY,
+    `Not enough room in the browser. This file has 4 KB, and the browser reports about 1 KB left. The download was stopped. Remove stored files from the browser, or free some space on this disk. ${other}`,
+  );
+  assert.deepEqual(await hashes(page), before);
+  await released(page);
+
+  await page.unrouteAll();
+  await room(page, 1000);
+  await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: Buffer.alloc(2000, 3) }));
+  await startAgain(page);
+  await says(page, ENTRY, COMPLETE);
+  assert.deepEqual(await files(page), {
+    [`${id(1)}.data`]: 2000,
+    [`${id(1)}.done`]: record(2000, { name: "pack-1" }).length,
+  });
+});
+
+test("after a bot that did not continue, a failed start again leaves an interrupted download", async () => {
+  const page = await interrupted();
+  await page.route("**/api/download*", (route) => json(route, 502, { error: "not_resumed" }));
+  await press(page, "Resume");
+  await says(page, ENTRY, notContinued("1 KB", "2 KB"));
+  await page.unrouteAll();
+  await page.route("**/api/download*", (route) => json(route, 502, { error: "bot_offline" }));
+
+  await startAgain(page);
+
+  await says(page, ENTRY, `The bot is not on the network. Try again later, or choose another bot. ${KEPT}`);
+  assert.deepEqual(await buttons(page), ["Resume", "Remove from browser"]);
+  assert.deepEqual(await files(page), ofPartial(1024, 2048));
+});
+
+test("a mark that cannot be written lasts until the page closes", async () => {
+  const page = await interrupted();
+  await inWorker(
+    page,
+    `const get = FileSystemDirectoryHandle.prototype.getFileHandle;
+    FileSystemDirectoryHandle.prototype.getFileHandle = function (name, options) {
+      if (options?.create && name.endsWith(".other")) return Promise.reject(new DOMException("no", "QuotaExceededError"));
+      return get.call(this, name, options);
+    };`,
+  );
+  await page.route("**/api/download*", (route) => json(route, 409, { error: "other_file" }));
+  await press(page, "Resume");
+  await says(page, ENTRY, anotherFile("1 KB", "2 KB"));
+  assert.deepEqual(await buttons(page), ["Start again", "Remove from browser"]);
+  await page.unroute("**/api/download*");
+  await page.route("**/api/download*", (route) => json(route, 502, { error: "bot_offline" }));
+  await startAgain(page);
+  await says(
+    page,
+    ENTRY,
+    `The bot is not on the network. Try again later, or choose another bot. ${anotherFile("1 KB", "2 KB")}`,
+  );
+
+  await page.unrouteAll();
+  await page.reload();
+
+  await says(page, ENTRY, KEPT);
+});
+
+test("a start again that fails after the old bytes are gone keeps none under the new name", async () => {
+  const steps = [
+    // The new record cannot be written.
+    `const open = FileSystemFileHandle.prototype.createSyncAccessHandle;
+    FileSystemFileHandle.prototype.createSyncAccessHandle = function () {
+      if (this.name.endsWith(".part")) throw new DOMException("no", "InvalidStateError");
+      return open.apply(this);
+    };`,
+    // The mark cannot be deleted.
+    `const real = FileSystemDirectoryHandle.prototype.removeEntry;
+    FileSystemDirectoryHandle.prototype.removeEntry = function (name) {
+      if (name.endsWith(".other")) return Promise.reject(new DOMException("no", "InvalidStateError"));
+      return real.call(this, name);
+    };`,
+  ];
+  for (const broken of steps) {
+    const page = await seeded([
+      [`${id(1)}.data`, 1024], [`${id(1)}.part`, record(2048)], [`${id(1)}.other`, ""],
+    ]);
+    await page.goto(base);
+    await enter(page, TOKEN);
+    await inWorker(page, broken);
+    await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: Buffer.alloc(4096) }));
+
+    await startAgain(page);
+
+    await page.waitForFunction(
+      (selector) => document.querySelector(selector).textContent.startsWith("The browser could not write the file."),
+      ENTRY,
+    );
+    assert.equal((await files(page))[`${id(1)}.data`], 0);
+    await released(page);
+  }
+});
+
+test("a crash between the steps of a start again shows no old byte under the new name", async () => {
+  const newer = record(4096, { name: "newer.bin" });
+  for (const [part, mark, name, text] of [
+    [record(2048), true, "part.bin", anotherFile("0 KB", "2 KB")],
+    [newer, true, "newer.bin", anotherFile("0 KB", "4 KB")],
+    [newer, false, "newer.bin", keptText("0 KB", "4 KB")],
+  ]) {
+    const page = await seeded([
+      [`${id(1)}.data`, 0], [`${id(1)}.part`, part], ...(mark ? [[`${id(1)}.other`, ""]] : []),
+    ]);
+    await page.goto(base);
+
+    await says(page, ENTRY, text);
+    await says(page, "#entries .name", name);
+  }
 });

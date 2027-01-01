@@ -252,6 +252,9 @@ name = "#made-up"
       server.close();
     }
     fronts = [];
+    // A bot the daemon never connected to still listens.
+    for (const { server } of ports.values()) server.close();
+    ports.clear();
     for (const socket of transfers) socket.destroy();
     transfers.clear();
     assert.deepEqual(problems.splice(0), []);

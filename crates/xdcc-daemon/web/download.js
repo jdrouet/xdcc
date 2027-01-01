@@ -93,6 +93,8 @@ async function download({ id, mode, token, pack, announced, reserved }, director
   // There is a partial file to keep once this is set.
   let record = null;
   let stored = 0;
+  // Marked as another file: never resumed.
+  let other = false;
   let handle = null;
 
   const close = () => {
@@ -118,7 +120,7 @@ async function download({ id, mode, token, pack, announced, reserved }, director
     }
     stored = handle?.getSize() ?? stored;
     close();
-    return { state: "interrupted", record, stored, ...failure };
+    return { state: "interrupted", record, stored, other, ...failure };
   };
 
   // One request, and its bytes into the data file. Resolves to null once the file is whole, else to the failure.
@@ -130,7 +132,9 @@ async function download({ id, mode, token, pack, announced, reserved }, director
     };
     try {
       const { network, bot, number } = record ?? pack;
-      const parameters = new URLSearchParams({ network, bot, number, ...(record && { name: record.name, size: record.size }) });
+      // What the answer must be the rest of. Starting again takes any file.
+      const known = mode === "again" ? null : record;
+      const parameters = new URLSearchParams({ network, bot, number, ...(known && { name: known.name, size: known.size }) });
       const headers = { Authorization: `Bearer ${token}` };
       if (position > 0) headers.Range = `bytes=${position}-`;
 
@@ -154,20 +158,36 @@ async function download({ id, mode, token, pack, announced, reserved }, director
       const asked =
         position > 0
           ? response.status === 206 &&
-            response.headers.get("Content-Range") === `bytes ${position}-${record.size - 1}/${record.size}`
+            response.headers.get("Content-Range") === `bytes ${position}-${known.size - 1}/${known.size}`
           : response.status === 200;
-      if (!asked || (record !== null && sent !== record.size - position)) {
-        return { code: record === null ? undefined : "not_rest" };
+      if (!asked || (known !== null && sent !== known.size - position)) {
+        return { code: known === null ? undefined : "not_rest" };
       }
 
-      if (record === null) {
+      if (known === null) {
         const free = await freeRoom(0);
-        if (sent > free) return { code: "no_exact_room", size: sent, free };
-        await directory.getFileHandle(`${id}.data`, { create: true });
-        const first = { name: fileName(response, number), size: sent, network, bot, number, started };
+        // The bytes kept until now are deleted first.
+        if (sent - stored > free) return { code: "no_exact_room", size: sent, free };
+        const next = {
+          name: fileName(response, number),
+          size: sent,
+          network,
+          bot,
+          number,
+          started: record?.started ?? started,
+        };
+        const file = await directory.getFileHandle(`${id}.data`, { create: true });
+        // Emptied before the new record, so that no old byte is ever under the new name.
+        handle = await file.createSyncAccessHandle();
+        handle.truncate(0);
+        handle.flush();
+        close();
+        stored = 0;
         // Before the first byte, so that whatever arrives can be resumed.
-        await writeRecord(".part", first);
-        record = first;
+        await writeRecord(".part", next);
+        record = next;
+        await remove(directory, id, [".other"]);
+        other = false;
       }
       handle = await (await directory.getFileHandle(`${id}.data`)).createSyncAccessHandle();
       handle.truncate(position);
@@ -216,23 +236,31 @@ async function download({ id, mode, token, pack, announced, reserved }, director
 
   try {
     let position = 0;
-    if (mode === "resume") {
+    if (mode !== "new") {
       const found = await classify(directory, id);
-      if (found.state !== "interrupted" || found.other) return found;
-      ({ record, stored } = found);
-      position = Math.max(stored - REWIND, 0);
-      const missing = record.size - stored;
-      const free = await freeRoom(reserved);
-      if (missing > free) return await fail({ code: "no_rest_room", size: missing, free });
+      if (found.state !== "interrupted" || (mode === "resume" && found.other)) return found;
+      ({ record, stored, other } = found);
+      // Starting again has no size to check before the answer.
+      if (mode === "resume") {
+        position = Math.max(stored - REWIND, 0);
+        const missing = record.size - stored;
+        const free = await freeRoom(reserved);
+        if (missing > free) return await fail({ code: "no_rest_room", size: missing, free });
+      }
     } else {
       const free = await freeRoom(reserved);
       // 0 means unknown.
       if (announced > 0 && announced > free) return await fail({ code: "no_room", size: announced, free });
     }
     // A position equal to the size has nothing left to ask.
-    if (position !== record?.size) {
+    if (mode !== "resume" || position !== record.size) {
       postMessage({ state: "waiting" });
       const failure = await attempt(position);
+      if (failure?.code === "other_file" && mode === "resume") {
+        // Without the mark, the daemon refuses again after a reload.
+        await directory.getFileHandle(`${id}.other`, { create: true }).catch(() => {});
+        other = true;
+      }
       if (failure !== null) return await fail(failure);
     }
     return await complete();
@@ -261,7 +289,7 @@ async function peek(id) {
 async function run(job) {
   try {
     const directory = await downloads();
-    if (job.mode === "new" || job.mode === "resume") return await download(job, directory);
+    if (["new", "resume", "again"].includes(job.mode)) return await download(job, directory);
     const found = await classify(directory, job.id);
     // A partial file that another tab completed meanwhile is not deleted.
     if (job.mode === "list" || found.state === "absent" || (job.partial && found.state === "complete")) return found;
