@@ -213,7 +213,7 @@ A `401` also does what it does for a search: token removed, results removed, tok
 
   If closing the file or writing the record fails, the worker removes the data and the record.
 - **A file without a valid record, or with another size than its record says, is never offered.**
-- On opening, a file is partial only when its record is absent or malformed, or when its size differs. It is then deleted. If reading the record fails for any other reason, leave the file alone.
+- On opening, only files named like `crypto.randomUUID()` are looked at: any other file is left alone. A file is partial only when its record is absent or malformed, or when its size differs. It is then deleted. If reading the record fails for any other reason, leave the file alone.
 
 ### Several tabs
 
