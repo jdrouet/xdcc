@@ -75,7 +75,7 @@ Passing the bytes of a transfer to the browser as they arrive, without keeping t
 _Avoid_: Proxy, cache
 
 **Browser storage**:
-The private space of the browser where a download is written until it is complete.
+The private space of the browser where a download is written. A complete file stays there until the user removes it.
 _Avoid_: Browser fs, cache
 
 **Save**:
@@ -101,5 +101,5 @@ The secret a user enters to use the web UI. The daemon reads it from its configu
 _Avoid_: Password, API key
 
 **Web UI**:
-The page served by the daemon to search packs and, later, to download them.
+The page served by the daemon to search packs and download them.
 _Avoid_: Frontend, client, app

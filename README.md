@@ -7,7 +7,7 @@ Tools to find files offered by bots on IRC and download them:
 - a daemon that stays connected to several IRC networks and channels, and indexes the announced packs in SQLite,
 - a web UI to search the index and download packs through the browser. The server keeps no copy of the files.
 
-So far the daemon connects to the configured networks, logs in to your accounts, joins the channels, stays there, indexes the announced packs, serves a [web page](#web-ui) to search them and [downloads a pack](#downloading) through its HTTP API. The page has no download button yet. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
+So far the daemon connects to the configured networks, logs in to your accounts, joins the channels, stays there, indexes the announced packs, and serves a [web page](#web-ui) to search them and [download them](#downloading-in-the-page). [Downloading](#downloading) also works through its HTTP API. The work is planned in the [issues](https://github.com/jdrouet/xdcc/issues) and [milestones](https://github.com/jdrouet/xdcc/milestones).
 
 ## Configuration
 
@@ -167,7 +167,7 @@ The variable or the file follows the same rules as the other [secrets](#configur
 
 Without `[web]`, the daemon logs `web UI off` and works as before, so a 0.2.0 configuration keeps working. With `[web]`, the daemon does not start if it cannot take the port: it prints `cannot listen on` with the reason.
 
-The daemon speaks plain HTTP. On the same machine, open `http://127.0.0.1:8080` and enter the token. The browser keeps it until you close the tab or choose "Forget token".
+The daemon speaks plain HTTP. On the same machine, open `http://127.0.0.1:8080` and enter the token. The browser keeps it until you close the tab or choose "Forget token". Downloaded files stay: see [Downloading in the page](#downloading-in-the-page).
 
 ### Searching
 
@@ -180,9 +180,24 @@ Type words of the file name:
 
 A search has at most 200 characters and 20 words. Results are ordered by file name and come 50 at a time.
 
+### Downloading in the page
+
+1. Choose "Download" on a result. The page asks the bot through the daemon and writes the file to the private storage of the browser.
+2. When the file is complete, choose "Save to disk". The browser copies it to your disk, so you need room for it twice.
+3. Check that the copy is complete, then choose "Remove from browser".
+
+- The page needs HTTPS, or `http://127.0.0.1` or `http://localhost`. Otherwise it can only search.
+- Keep the page open during a download. Closing or reloading it stops the download, and the partial file is deleted the next time the page opens. A download cannot be resumed.
+- Complete files stay in the browser after a reload and after "Forget token", until you remove them. On a borrowed computer, remove them yourself. The browser may also delete them.
+- The page checks the room before it asks the bot, from what the browser reports. The report can be wrong. Safari before 17 reports nothing, so there the page cannot check before asking.
+- Firefox limits what a site may store, to at most 10 GiB unless you accept when it asks to store more. The private windows of Firefox and Safari cannot store files.
+- If the page is closed while a bot sends nothing, the daemon only notices when it next writes to the page. The bot can stay busy for up to 120 seconds.
+
+The page needs at least Chrome 102, Firefox 111 or Safari 15.4. Only Chromium was tested: what this section says of Firefox and Safari comes from their documentation.
+
 ### From another machine
 
-Never open the port itself to other machines: the token would travel unencrypted. Use a reverse proxy with HTTPS, or an SSH tunnel.
+Never open the port itself to other machines: the token would travel unencrypted. Use a reverse proxy with HTTPS, or an SSH tunnel. Downloading in the page also needs one of the two, as browsers only store files for HTTPS and local addresses.
 
 **Reverse proxy.** This example uses [Caddy](https://caddyserver.com) on the machine of the daemon. It works with the package, the archive and [Docker](#docker). You need a DNS name that points to the machine, with ports 80 and 443 open, so that Caddy can get a certificate.
 
@@ -202,6 +217,8 @@ xdcc.example.net {
 sudo systemctl reload caddy
 ```
 
+A proxy must not compress `/api/download`: the page refuses a compressed answer, as it could not tell whether the file is complete. The example above does not compress.
+
 Then open `https://xdcc.example.net`. Caddy keeps no access log unless you add one. An access log contains the searched words, which are part of the address. It does not contain the token, which is sent in a header whose value Caddy redacts by default.
 
 **SSH tunnel.** Without a DNS name, run this on your computer and keep it open, then open `http://127.0.0.1:8080` there:
@@ -212,7 +229,7 @@ ssh -L 8080:127.0.0.1:8080 you@your-server
 
 ## Downloading
 
-`GET /api/download` asks a bot for one pack and relays the file as it arrives. The daemon keeps no copy. It needs the `[web]` table and the same token as the [web UI](#web-ui). The page cannot start a download yet.
+`GET /api/download` asks a bot for one pack and relays the file as it arrives. The daemon keeps no copy. It needs the `[web]` table and the same token as the [web UI](#web-ui). The [page](#downloading-in-the-page) uses it.
 
 | Parameter | Value |
 | --- | --- |
@@ -291,7 +308,7 @@ Only public addresses are accepted. To try the daemon with a bot on your own mac
 - waiting in the queue of a bot,
 - packs or bots that ask for a password,
 - passive offers, where the bot connects to the daemon,
-- a download button in the web page.
+- showing the progress of a download in the web page, or cancelling it there.
 
 ## Running
 
