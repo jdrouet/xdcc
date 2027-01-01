@@ -18,6 +18,9 @@ const FILES = {
   SilentBot: "made up silent.bin",
   SlowBot: "made up slow.bin",
   FullBot: "made up full.bin",
+  KeptBot: "made up kept.bin",
+  AbandonBot: "made up abandoned.bin",
+  TabsBot: "made up tabs.bin",
 };
 
 start({
@@ -418,4 +421,135 @@ test("each failure has its text", async () => {
   await says(page, ENTRY, "The daemon no longer accepts this token. Enter it again, then start the download again.");
   await says(page, "#token-status", "The daemon no longer accepts this token. Enter it again.");
   assert.equal(await page.locator("#downloads").isVisible(), true);
+});
+
+const INCOMPLETE = "Incomplete downloads from an earlier visit were deleted.";
+
+const storedNames = (page) =>
+  page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads");
+    const names = [];
+    for await (const name of directory.keys()) names.push(name);
+    return names.sort();
+  });
+
+test("a complete file is still there after a reload, without the token", async () => {
+  const page = await found("made up kept");
+  const content = bytes(200_000);
+  const connected = offer("KeptBot", FILES.KeptBot, content.length);
+  await press(page, "Download");
+  (await connected).write(content);
+  await says(page, ENTRY, COMPLETE);
+  const texts = await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads");
+    const all = [];
+    for await (const handle of directory.values()) all.push(await (await handle.getFile()).text());
+    return all;
+  });
+  assert.equal(texts.length, 2);
+  assert.ok(texts.every((text) => !text.includes(TOKEN)));
+
+  await press(page, "Forget token");
+  await page.reload();
+
+  await says(page, ENTRY, COMPLETE);
+  assert.equal(await page.locator("#token-view").isVisible(), true);
+  await says(page, "#entries .name", FILES.KeptBot);
+  await says(page, "#entries dd", "195.3 KB (200,000 bytes)");
+  await says(page, "#downloads-note", "");
+  const file = await saved(page);
+  assert.equal(file.name, FILES.KeptBot);
+  assert.equal(sha256(file.data), sha256(content));
+});
+
+test("the partial file of a closed page is deleted and said so", async () => {
+  const page = await found("made up abandoned");
+  const connected = offer("AbandonBot", FILES.AbandonBot, MIB);
+  await press(page, "Download");
+  (await connected).write(bytes(MIB / 2));
+  await hasBytes(page, 1);
+
+  await page.reload();
+
+  await says(page, "#downloads-note", INCOMPLETE);
+  assert.deepEqual(await storedNames(page), []);
+  assert.equal(await page.locator("#entries li").count(), 0);
+});
+
+test("only complete files are offered, newest first, and what cannot be read stays", async () => {
+  const page = await open();
+  // A page of the same origin that does not run the script, so nothing cleans up meanwhile.
+  await page.goto(`${base}/page.css`);
+  const record = (name, started, more) =>
+    JSON.stringify({ name, size: 3, network: "example", bot: "ExampleBot", number: 1, started, ...more });
+  const id = (n) => `00000000-0000-4000-8000-00000000000${n}`;
+  await page.evaluate(
+    async ([files, unreadable]) => {
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle("xdcc-downloads", { create: true });
+      for (const [name, text] of files) {
+        const writable = await (await directory.getFileHandle(name, { create: true })).createWritable();
+        await writable.write(text);
+        await writable.close();
+      }
+      // A record that is a directory can be neither absent nor malformed.
+      await directory.getDirectoryHandle(`${unreadable}.json`, { create: true });
+    },
+    [
+      [
+        [id(1), "abc"],
+        [`${id(1)}.json`, record("older.bin", 1000)],
+        [id(2), "abc"],
+        [`${id(2)}.json`, record("<img src=x>\u202Enewer.bin", 2000)],
+        [id(3), "abc"],
+        [`${id(3)}.json`, "{not json"],
+        [id(4), "ab"],
+        [`${id(4)}.json`, record("wrong-size.bin", 3000)],
+        [id(5), "abc"],
+        [`${id(5)}.json`, record("bad-field.bin", 4000, { number: "1" })],
+        [`${id(6)}.json`, record("no-data.bin", 5000)],
+        [id(7), "abc"],
+      ],
+      id(7),
+    ],
+  );
+
+  await page.goto(base);
+
+  await says(page, "#downloads-note", INCOMPLETE);
+  const kept = [id(1), `${id(1)}.json`, id(2), `${id(2)}.json`, id(7), `${id(7)}.json`];
+  await page.waitForFunction(async (count) => {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads");
+    let found = 0;
+    for await (const _ of directory.keys()) found += 1;
+    return found === count;
+  }, kept.length);
+  assert.deepEqual(await storedNames(page), kept);
+  await page.locator("#entries li").nth(1).waitFor();
+  assert.deepEqual(await page.locator("#entries .name").allTextContents(), ["<img src=x>\uFFFDnewer.bin", "older.bin"]);
+  assert.equal(await page.locator("#entries img").count(), 0);
+});
+
+test("a second tab does not break a download, and lists the file once it is complete", async () => {
+  const page = await found("made up tabs");
+  const content = bytes(MIB);
+  const connected = offer("TabsBot", FILES.TabsBot, content.length);
+  await press(page, "Download");
+  const socket = await connected;
+  socket.write(content.subarray(0, MIB / 2));
+  await hasBytes(page, 1);
+
+  const other = await page.context().newPage();
+  await other.goto(base);
+  // It waits for the lock of the download.
+  await other.waitForFunction(async () => (await navigator.locks.query()).pending.length === 1);
+  socket.write(content.subarray(MIB / 2));
+
+  await says(page, ENTRY, COMPLETE);
+  await says(other, ENTRY, COMPLETE);
+  await says(other, "#downloads-note", "");
+  assert.equal((await storedNames(other)).length, 2);
 });
