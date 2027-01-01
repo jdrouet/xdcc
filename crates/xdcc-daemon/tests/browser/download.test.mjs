@@ -1155,3 +1155,28 @@ test("a stored name is made safe before saving", async () => {
     assert.equal((await saved(page)).name, expected);
   }
 });
+
+test("the dialog keeps the extension of a right to left name on the right", async () => {
+  const record = { name: "ملف تجريبي.pdf", size: 3, network: "example", bot: "ExampleBot", number: 1, started: 1 };
+  const page = await seeded([
+    [id(1), "abc"],
+    [`${id(1)}.json`, JSON.stringify(record)],
+  ]);
+  await page.goto(base);
+  await says(page, ENTRY, COMPLETE);
+  await press(page, "Remove from browser");
+
+  const [name, extension] = await page.evaluate(() => {
+    const text = document.querySelector("#remove-text bdi").firstChild;
+    const box = (start, end) => {
+      const range = document.createRange();
+      range.setStart(text, start);
+      range.setEnd(text, end);
+      return range.getBoundingClientRect().toJSON();
+    };
+    const dot = text.data.lastIndexOf(".");
+    return [box(0, dot), box(dot + 1, text.data.length)];
+  });
+
+  assert.ok(extension.left >= name.right, JSON.stringify({ name, extension }));
+});

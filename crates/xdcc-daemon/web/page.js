@@ -356,6 +356,7 @@ async function removeStored(download) {
 
 function confirmRemoval(download) {
   const name = element("bdi", clean(download.name));
+  name.dir = "ltr";
   const bytes = download.size.toLocaleString("en-GB");
   removeText.replaceChildren(
     name,
