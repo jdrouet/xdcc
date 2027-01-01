@@ -21,6 +21,7 @@ const FILES = {
   KeptBot: "made up kept.bin",
   AbandonBot: "made up abandoned.bin",
   TabsBot: "made up tabs.bin",
+  RemoveBot: "made up remove.bin",
 };
 
 start({
@@ -478,13 +479,13 @@ test("the partial file of a closed page is deleted and said so", async () => {
   assert.equal(await page.locator("#entries li").count(), 0);
 });
 
-test("only complete files are offered, newest first, and what cannot be read stays", async () => {
+const id = (n) => `00000000-0000-4000-8000-00000000000${n}`;
+
+/** A tab that opens on the storage holding `files`. A record of `unreadable` is a directory. */
+async function seeded(files, unreadable) {
   const page = await open();
   // A page of the same origin that does not run the script, so nothing cleans up meanwhile.
   await page.goto(`${base}/page.css`);
-  const record = (name, started, more) =>
-    JSON.stringify({ name, size: 3, network: "example", bot: "ExampleBot", number: 1, started, ...more });
-  const id = (n) => `00000000-0000-4000-8000-00000000000${n}`;
   await page.evaluate(
     async ([files, unreadable]) => {
       const root = await navigator.storage.getDirectory();
@@ -495,25 +496,32 @@ test("only complete files are offered, newest first, and what cannot be read sta
         await writable.close();
       }
       // A record that is a directory can be neither absent nor malformed.
-      await directory.getDirectoryHandle(`${unreadable}.json`, { create: true });
+      if (unreadable) await directory.getDirectoryHandle(`${unreadable}.json`, { create: true });
     },
+    [files, unreadable],
+  );
+  return page;
+}
+
+test("only complete files are offered, newest first, and what cannot be read stays", async () => {
+  const record = (name, started, more) =>
+    JSON.stringify({ name, size: 3, network: "example", bot: "ExampleBot", number: 1, started, ...more });
+  const page = await seeded(
     [
-      [
-        [id(1), "abc"],
-        [`${id(1)}.json`, record("older.bin", 1000)],
-        [id(2), "abc"],
-        [`${id(2)}.json`, record("<img src=x>\u202Enewer.bin", 2000)],
-        [id(3), "abc"],
-        [`${id(3)}.json`, "{not json"],
-        [id(4), "ab"],
-        [`${id(4)}.json`, record("wrong-size.bin", 3000)],
-        [id(5), "abc"],
-        [`${id(5)}.json`, record("bad-field.bin", 4000, { number: "1" })],
-        [`${id(6)}.json`, record("no-data.bin", 5000)],
-        [id(7), "abc"],
-      ],
-      id(7),
+      [id(1), "abc"],
+      [`${id(1)}.json`, record("older.bin", 1000)],
+      [id(2), "abc"],
+      [`${id(2)}.json`, record("<img src=x>\u202Enewer.bin", 2000)],
+      [id(3), "abc"],
+      [`${id(3)}.json`, "{not json"],
+      [id(4), "ab"],
+      [`${id(4)}.json`, record("wrong-size.bin", 3000)],
+      [id(5), "abc"],
+      [`${id(5)}.json`, record("bad-field.bin", 4000, { number: "1" })],
+      [`${id(6)}.json`, record("no-data.bin", 5000)],
+      [id(7), "abc"],
     ],
+    id(7),
   );
 
   await page.goto(base);
@@ -552,4 +560,110 @@ test("a second tab does not break a download, and lists the file once it is comp
   await says(other, ENTRY, COMPLETE);
   await says(other, "#downloads-note", "");
   assert.equal((await storedNames(other)).length, 2);
+});
+
+const REMOVAL = (name, bytes) =>
+  `${name} will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has ${bytes} bytes.`;
+const dialog = (page) => page.locator("#remove-dialog");
+const focusedText = (page) => page.evaluate(() => document.activeElement.textContent);
+
+test("removing asks first, then leaves no file", async () => {
+  const page = await found("made up remove");
+  const connected = offer("RemoveBot", FILES.RemoveBot, 200_000);
+  await press(page, "Download");
+  (await connected).write(bytes(200_000));
+  await says(page, ENTRY, COMPLETE);
+  await saved(page);
+  await page.evaluate(() => {
+    const revoke = URL.revokeObjectURL;
+    window.revoked = [];
+    URL.revokeObjectURL = (url) => (window.revoked.push(url), revoke(url));
+  });
+
+  for (const keep of [() => press(page, "Keep"), () => page.keyboard.press("Escape")]) {
+    await press(page, "Remove from browser");
+    await says(page, "#remove-text", REMOVAL(FILES.RemoveBot, "200,000"));
+    assert.equal(await focusedText(page), "Keep");
+
+    await keep();
+
+    assert.equal(await dialog(page).isVisible(), false);
+    assert.equal(await focusedText(page), "Remove from browser");
+    assert.equal((await storedNames(page)).length, 2);
+  }
+
+  await press(page, "Remove from browser");
+  await press(page, "Remove");
+
+  await says(page, "#downloads-note", "No downloads in this browser.");
+  assert.deepEqual(await storedNames(page), []);
+  assert.equal(await page.locator("#entries li").count(), 0);
+  await says(page, RESULT, "");
+  await page.getByRole("button", { name: "Download", exact: true }).waitFor();
+  assert.match(await page.evaluate(() => window.revoked.join()), /^blob:/);
+});
+
+const oneStored = async () => {
+  const record = { name: "kept.bin", size: 3, network: "example", bot: "ExampleBot", number: 1, started: 1 };
+  const page = await seeded([
+    [id(1), "abc"],
+    [`${id(1)}.json`, JSON.stringify(record)],
+  ]);
+  await page.goto(base);
+  await says(page, ENTRY, COMPLETE);
+  return page;
+};
+
+const confirmRemoval = async (page) => {
+  await press(page, "Remove from browser");
+  await press(page, "Remove");
+};
+
+test("removing takes the lock of the file", async () => {
+  const page = await oneStored();
+  await page.evaluate(
+    (name) =>
+      new Promise((locked) => {
+        void navigator.locks.request(name, () => new Promise((release) => locked((window.release = release))));
+      }),
+    id(1),
+  );
+
+  await confirmRemoval(page);
+
+  await page.waitForFunction(async () => (await navigator.locks.query()).pending.length === 1);
+  assert.equal((await storedNames(page)).length, 2);
+  await page.evaluate(() => window.release());
+  await says(page, "#downloads-note", "No downloads in this browser.");
+  assert.deepEqual(await storedNames(page), []);
+});
+
+test("a file another tab removed is gone", async () => {
+  const page = await oneStored();
+  await page.evaluate(async (name) => {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads");
+    await directory.removeEntry(name);
+    await directory.removeEntry(`${name}.json`);
+  }, id(1));
+
+  await confirmRemoval(page);
+
+  await says(page, ENTRY, GONE);
+  assert.equal(await page.getByRole("button", { name: "Remove from browser" }).count(), 0);
+  await page.getByRole("button", { name: "Dismiss" }).waitFor();
+});
+
+test("a file the browser cannot delete keeps its entry", async () => {
+  const page = await oneStored();
+  await page.evaluate(() => {
+    FileSystemDirectoryHandle.prototype.removeEntry = () =>
+      Promise.reject(new DOMException("no", "NoModificationAllowedError"));
+  });
+
+  await confirmRemoval(page);
+
+  await says(page, ENTRY, "The browser could not remove this file. Another tab may be using it. Try again.");
+  assert.equal((await storedNames(page)).length, 2);
+  await page.getByRole("button", { name: "Remove from browser" }).waitFor();
 });

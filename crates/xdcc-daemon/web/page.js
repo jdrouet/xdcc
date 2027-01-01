@@ -22,6 +22,10 @@ const downloadsNotice = byId("downloads-notice");
 const downloadsSection = byId("downloads");
 const downloadsNote = byId("downloads-note");
 const entries = byId("entries");
+const removeDialog = byId("remove-dialog");
+const removeText = byId("remove-text");
+const keepButton = byId("keep");
+const removeButton = byId("remove");
 
 const dates = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" });
 
@@ -229,7 +233,7 @@ function paint(download, state, text = STATES[state], message = "") {
   Object.assign(download, { state, text, message });
   const { entry, result } = download;
   write(entry, download);
-  entry.save.hidden = state !== "complete" && state !== "asked";
+  entry.save.hidden = entry.remove.hidden = state !== "complete" && state !== "asked";
   entry.dismiss.hidden = !isOver(download);
   if (result.download === download) {
     write(result, download);
@@ -239,6 +243,7 @@ function paint(download, state, text = STATES[state], message = "") {
 
 function forgetDownload(download) {
   kept.delete(download);
+  URL.revokeObjectURL(download.url);
   download.entry.node.remove();
   const { result } = download;
   if (result.download === download) {
@@ -276,9 +281,45 @@ async function save(download) {
   paint(download, "asked");
 }
 
+async function removeStored(download) {
+  const { id } = download;
+  try {
+    const found = await directory;
+    await navigator.locks.request(id, async () => {
+      const file = await storedFile(found, id);
+      if (file !== null) await found.removeEntry(id);
+      await found.removeEntry(`${id}.json`).catch((error) => {
+        if (error.name !== "NotFoundError") throw error;
+      });
+      if (file === null) {
+        paint(download, "gone");
+      } else {
+        forgetDownload(download);
+      }
+    });
+  } catch {
+    paint(download, download.state, "The browser could not remove this file. Another tab may be using it. Try again.");
+  }
+}
+
+function confirmRemoval(download) {
+  const name = element("bdi", clean(download.name));
+  const bytes = download.size.toLocaleString("en-GB");
+  removeText.replaceChildren(
+    name,
+    ` will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has ${bytes} bytes.`,
+  );
+  removeButton.onclick = () => {
+    removeDialog.close();
+    removeStored(download);
+  };
+  removeDialog.showModal();
+}
+
 const packKey = ({ network, bot, number }) => JSON.stringify([network, bot, number]);
 
 function showExactSize(download, bytes) {
+  download.size = bytes;
   download.entry.node.querySelector("dd").textContent = `${amount(bytes)} (${bytes.toLocaleString("en-GB")} bytes)`;
 }
 
@@ -289,8 +330,9 @@ function addEntry(pack, download) {
   node.dataset.started = download.started;
   const entry = { node, ...stateLines() };
   entry.save = button("Save to disk", () => save(download));
+  entry.remove = button("Remove from browser", () => confirmRemoval(download));
   entry.dismiss = button("Dismiss", () => forgetDownload(download));
-  node.append(entry.state, entry.answer, field(entry.save, entry.dismiss));
+  node.append(entry.state, entry.answer, field(entry.save, entry.remove, entry.dismiss));
   download.entry = entry;
   kept.add(download);
   const older = [...entries.children].find((other) => Number(other.dataset.started) < download.started);
@@ -625,6 +667,7 @@ searchForm.addEventListener("submit", (event) => {
   search();
 });
 more.addEventListener("click", showMore);
+keepButton.addEventListener("click", () => removeDialog.close());
 forget.addEventListener("click", () => {
   dropToken();
   queryInput.value = "";
