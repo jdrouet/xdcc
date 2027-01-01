@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -51,7 +52,7 @@ fn serve(test: &str) -> Web {
         database,
         index,
         stop,
-        served: tokio::spawn(server.serve(stopped)),
+        served: tokio::spawn(server.serve(HashMap::new(), stopped)),
     }
 }
 

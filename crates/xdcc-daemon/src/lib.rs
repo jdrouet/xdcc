@@ -10,6 +10,7 @@ pub mod search;
 pub mod transfer;
 pub mod web;
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,13 +46,14 @@ pub async fn run(
     // Not in the set: it must outlive the networks to store what they queued.
     let mut writer = tokio::task::spawn_blocking(move || store(&index, queue));
     let mut tasks = JoinSet::new();
+    let mut bots = HashMap::new();
     for network in config.networks {
-        // Nothing asks for packs yet.
-        let (_, requests) = request::channel();
+        let (requester, requests) = request::channel();
+        bots.insert(network.name.clone(), requester);
         spawn(&mut tasks, network, packs.clone(), requests, stop.clone());
     }
     if let Some(web) = web {
-        tasks.spawn(web.serve(stop.clone()));
+        tasks.spawn(web.serve(bots, stop.clone()));
     }
     let mut writing = true;
     let mut ended = loop {

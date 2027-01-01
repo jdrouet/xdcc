@@ -1,6 +1,7 @@
 mod announcement;
 mod cli;
 mod config;
+mod download;
 mod fake_bot;
 mod fake_server;
 mod index;
