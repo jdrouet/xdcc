@@ -187,11 +187,31 @@ A search has at most 200 characters and 20 words. Results are ordered by file na
 3. Check that the copy is complete, then choose "Remove from browser".
 
 - The page needs HTTPS, or `http://127.0.0.1` or `http://localhost`. Otherwise it can only search.
-- Keep the page open during a download. Closing or reloading it stops the download, and the partial file is deleted the next time the page opens. The page cannot resume a download yet: only the [HTTP API](#resuming) can.
-- Complete files stay in the browser after a reload and after "Forget token", until you remove them. On a borrowed computer, remove them yourself. The browser may also delete them.
+- Keep the page open during a download. Closing or reloading it stops the download. The browser warns first, except Safari on iOS. The partial file is kept.
+- Complete and partial files stay in the browser after a reload and after "Forget token", until you remove them. On a borrowed computer, remove them yourself. The browser may also delete them.
 - The page checks the room before it asks the bot, from what the browser reports. The report can be wrong. Safari before 17 reports nothing, so there the page cannot check before asking.
 - Firefox limits what a site may store, to at most 10 GiB unless you accept when it asks to store more. The private windows of Firefox and Safari cannot store files.
-- If the page is closed while a bot sends nothing, the daemon only notices when it next writes to the page. The bot can stay busy for up to 120 seconds.
+- After a cut, or after the page is closed while a bot sends nothing, the daemon may only notice when it next writes to the page. The bot can stay busy for up to 2 minutes.
+
+#### Interrupted downloads
+
+A download that stops after its file started to arrive keeps its partial file, which the page lists with the number of bytes it has.
+
+**Automatic attempts.** When a transfer is cut and the page is still open, the page resumes it by itself. It waits 35 seconds, then 1, 2, 4 and 5 minutes after each attempt that added nothing to the file. An attempt that adds bytes brings the wait back to 35 seconds. The page stops after 5 attempts in a row without progress, after 50 attempts in all, or at once for a cause that cannot go away by itself. "Stop trying" ends them too. A hidden tab or a sleeping computer only delays an attempt.
+
+**Resume.** Choose "Resume" on the entry, or "Download" on a result with the same network, bot, pack number and file name. The page asks the bot to continue the file, and may ask again for the last 8 MiB of what it has. Opening the page never resumes anything by itself. Resuming needs the token.
+
+**Start again.** If the bot does not continue the file, you can try "Resume" again or choose "Start again" to get the whole file. The partial file is deleted only when the bot sends the file again.
+
+**Another file.** If the bot now offers another file under that pack number, nothing of it is added to yours, and the partial file cannot be resumed. "Start again" replaces it with the new file, and "Remove from browser" deletes it.
+
+Only one tab works on a download at a time. The others show that another tab has it.
+
+#### Files of another version
+
+A complete file stored by version 0.4.0 can still be saved and removed. The partial files that 0.4.0 left are deleted when the page opens, as they cannot be resumed. If you go back to 0.4.0, its page does not see the files that a newer page stored. They still use room, and only a newer page or clearing the site data of the browser removes them.
+
+#### Requirements
 
 The page needs at least Chrome 102, Firefox 111 or Safari 15.4. Only Chromium was tested: what this section says of Firefox and Safari comes from their documentation.
 
@@ -341,7 +361,6 @@ Only public addresses are accepted. To try the daemon with a bot on your own mac
 
 ### Not supported
 
-- resuming a download in the web page,
 - waiting in the queue of a bot,
 - packs or bots that ask for a password,
 - passive offers, where the bot connects to the daemon,

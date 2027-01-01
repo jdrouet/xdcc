@@ -51,7 +51,7 @@ _Avoid_: Updated at
 ### Getting files
 
 **Download**:
-A user's request to get one pack, from the moment it is asked until the browser has the whole file, or it failed or was cancelled. It remembers the file it was asked for, even if the pack changes afterwards.
+A user's request to get one pack, from the moment it is asked until the browser has the whole file, or it failed or was cancelled. An interrupted download is not over: it can be resumed. It remembers the file it was asked for, even if the pack changes afterwards.
 _Avoid_: Job, task
 
 **Offer**:
@@ -71,16 +71,24 @@ Continuing a download with a new transfer, from the bytes the browser already ha
 _Avoid_: Retry, restart
 
 **Position**:
-The number of bytes of a file the client already has, from which a resumed transfer continues.
+The number of bytes of a file that a resumed transfer continues from. It is at most what the client has.
 _Avoid_: Offset
+
+**Start again**:
+Downloading the pack of a partial file from the beginning, when the file cannot be continued.
+_Avoid_: Restart, retry
 
 **Relay**:
 Passing the bytes of a transfer to the browser as they arrive, without keeping them on the server.
 _Avoid_: Proxy, cache
 
 **Browser storage**:
-The private space of the browser where a download is written. A complete file stays there until the user removes it.
+The private space of the browser where a download is written. A file, complete or partial, stays there until the user removes it.
 _Avoid_: Browser fs, cache
+
+**Partial file**:
+The bytes of an interrupted download that are in the browser storage.
+_Avoid_: Temporary file, cache
 
 **Save**:
 Copying a complete download from the browser storage to the user's disk.
