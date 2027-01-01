@@ -1180,3 +1180,27 @@ test("the dialog keeps the extension of a right to left name on the right", asyn
 
   assert.ok(extension.left >= name.right, JSON.stringify({ name, extension }));
 });
+
+test("a refused token closes the removal dialog and focuses the token", async () => {
+  const record = { name: "kept.bin", size: 3, network: "example", bot: "ExampleBot", number: 1, started: 1 };
+  const page = await seeded([
+    [id(1), "abc"],
+    [`${id(1)}.json`, JSON.stringify(record)],
+  ]);
+  await page.goto(base);
+  await enter(page, TOKEN);
+  await search(page, "made up file");
+  let refuse;
+  const held = new Promise((caught) =>
+    page.route("**/api/download*", (route) => caught((refuse = () => json(route, 401, { error: "invalid_token" })))),
+  );
+  await press(page, "Download");
+  await bounded(held, "the download request");
+  await press(page, "Remove from browser");
+
+  await refuse();
+
+  await says(page, "#token-status", "The daemon no longer accepts this token. Enter it again.");
+  assert.equal(await page.locator("#remove-dialog").isVisible(), false);
+  assert.equal(await focused(page), "token");
+});

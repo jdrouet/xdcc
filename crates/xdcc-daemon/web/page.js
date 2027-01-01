@@ -562,6 +562,8 @@ function dropToken() {
 }
 
 function expired() {
+  // A modal dialog would keep the focus from the token.
+  removeDialog.close();
   dropToken();
   tokenInput.setAttribute("aria-invalid", "true");
   showTokenView("The daemon no longer accepts this token. Enter it again.", true);
