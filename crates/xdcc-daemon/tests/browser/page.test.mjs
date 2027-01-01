@@ -1,215 +1,36 @@
 // The page in a real browser. "check N" refers to docs/design/search-page.md.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
-import { after, afterEach, before, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
 
-import { chromium } from "playwright-core";
+import { TOKEN, base, enter, focused, hold, json, open, problems, says, search, signedIn, start } from "./harness.mjs";
 
-const TOKEN = "made-up-token-16";
-const LIMIT = 10_000;
-const DAEMON = resolve(
-  process.env.XDCC_DAEMON ??
-    fileURLToPath(new URL("../../../../target/debug/xdcc-daemon", import.meta.url)),
-);
 const LONG_NAME = `hostile ${"a".repeat(400)}.mkv`;
 const HEBREW_NAME = "hostile שלום עולם.mkv";
 const ARABIC_NAME = "ملف تجريبي.pdf";
-const PACKS = [
-  ["45M", "Made-up.File.tar"],
-  ["350M", "Made-up.Show.S01E01.720p.mkv"],
-  ["1.4G", "Made-up.Show.S01E02.720p.mkv"],
-  ["900K", "Made_up_Soundtrack_[FLAC].zip"],
-  ["2.8G", "made up documentary (2024).mp4"],
-  ["1M", "hostile <img src=x onerror=alert(1)>.tar"],
-  ["1M", "hostile Invoice\u202Egpj.exe"],
-  ["1M", LONG_NAME],
-  ["1M", HEBREW_NAME],
-  ...Array.from({ length: 60 }, (_, i) => ["7M", `Lengthy.File.${String(i + 1).padStart(3, "0")}.mkv`]),
-  ["9000T", "huge.claim.img"],
-  ["1023.99M", "rounded.claim.img"],
-  ["1M", ARABIC_NAME],
-  ["1M", "blank\u00ADname\u3164a\u2800b\u00A0c\u2003d.txt"],
-  // Announced last: once it is found, every pack is stored.
-  ["1M", "zz.marker"],
-];
 
-let irc, daemon, dir, browser, base;
-let contexts = [];
-const problems = [];
-
-function bounded(promise, what) {
-  let timer;
-  const late = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out: ${what}`)), LIMIT);
-  });
-  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
-}
-
-function fakeIrc() {
-  const sockets = new Set();
-  const server = createServer((socket) => {
-    sockets.add(socket);
-    socket.on("error", () => {});
-    socket.on("close", () => sockets.delete(socket));
-    const send = (line) => socket.write(`${line}\r\n`);
-    createInterface({ input: socket }).on("line", (line) => {
-      const [command, argument] = line.split(" ");
-      if (command === "USER") send(":irc.example 001 finder :Welcome");
-      if (command === "PING") send(`PONG ${argument}`);
-      if (command === "QUIT") socket.end();
-      if (command === "JOIN") {
-        send(":finder!f@host.example JOIN #made-up");
-        PACKS.forEach(([size, name], i) =>
-          send(`:ExampleBot!b@host.example PRIVMSG #made-up :#${i + 1} 1x [${size}] ${name}`),
-        );
-      }
-    });
-  });
-  server.drop = () => {
-    for (const socket of sockets) socket.destroy();
-    server.close();
-  };
-  return server;
-}
-
-function startDaemon(config) {
-  const child = spawn(DAEMON, [config], {
-    cwd: dir,
-    env: { XDCC_BROWSER_TOKEN: TOKEN },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  let log = "";
-  const address = new Promise((found, failed) => {
-    createInterface({ input: child.stderr }).on("line", (line) => {
-      log += `${line}\n`;
-      const match = /web UI on (http:\/\/\S+)/.exec(line);
-      if (match) found(match[1]);
-    });
-    child.on("error", failed);
-    child.on("exit", () => failed(new Error(`the daemon exited: ${log}`)));
-  });
-  return { child, address };
-}
-
-async function stored() {
-  const signal = AbortSignal.timeout(LIMIT);
-  for (;;) {
-    const response = await fetch(`${base}/api/packs?q=marker`, {
-      headers: { Authorization: `Bearer ${TOKEN}` },
-      signal,
-    });
-    if ((await response.json()).packs.length === 1) return;
-  }
-}
-
-const killDaemon = () => daemon?.child.kill("SIGKILL");
-
-before(async () => {
-  process.on("exit", killDaemon);
-  irc = fakeIrc();
-  await new Promise((listening) => irc.listen(0, "127.0.0.1", listening));
-  dir = await mkdtemp(join(tmpdir(), "xdcc-browser-"));
-  const config = join(dir, "xdcc.toml");
-  await writeFile(
-    config,
-    `[web]
-listen = "127.0.0.1:0"
-token_env = "XDCC_BROWSER_TOKEN"
-[networks.example]
-host = "127.0.0.1"
-port = ${irc.address().port}
-tls = false
-nickname = "finder"
-[[networks.example.channels]]
-name = "#made-up"
-`,
-  );
-  daemon = startDaemon(config);
-  base = await bounded(daemon.address, "the web address");
-  await stored();
-  browser = await chromium.launch();
+start({
+  packs: {
+    ExampleBot: [
+      ["45M", "Made-up.File.tar"],
+      ["350M", "Made-up.Show.S01E01.720p.mkv"],
+      ["1.4G", "Made-up.Show.S01E02.720p.mkv"],
+      ["900K", "Made_up_Soundtrack_[FLAC].zip"],
+      ["2.8G", "made up documentary (2024).mp4"],
+      ["1M", "hostile <img src=x onerror=alert(1)>.tar"],
+      ["1M", "hostile Invoice\u202Egpj.exe"],
+      ["1M", LONG_NAME],
+      ["1M", HEBREW_NAME],
+      ...Array.from({ length: 60 }, (_, i) => ["7M", `Lengthy.File.${String(i + 1).padStart(3, "0")}.mkv`]),
+      ["9000T", "huge.claim.img"],
+      ["1023.99M", "rounded.claim.img"],
+      ["1M", ARABIC_NAME],
+      ["1M", "blank\u00ADname\u3164a\u2800b\u00A0c\u2003d.txt"],
+    ],
+  },
 });
 
-after(async () => {
-  await browser?.close();
-  const child = daemon?.child;
-  if (child && child.exitCode === null && child.signalCode === null) {
-    const exited = new Promise((done) => child.once("exit", done));
-    child.kill("SIGTERM");
-    await bounded(exited, "the daemon to exit").catch(killDaemon);
-  }
-  irc?.drop();
-  if (dir) await rm(dir, { recursive: true, force: true });
-});
-
-// check 14, on every page of every test.
-afterEach(async () => {
-  await Promise.all(contexts.map((context) => context.close()));
-  contexts = [];
-  assert.deepEqual(problems.splice(0), []);
-});
-
-/** A tab of its own, on the token view. */
-async function open(options = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...options });
-  contexts.push(context);
-  context.setDefaultTimeout(LIMIT);
-  await context.addInitScript(() => {
-    document.addEventListener("securitypolicyviolation", (event) =>
-      console.error(`CSP violation: ${event.violatedDirective}`),
-    );
-  });
-  context.on("console", (message) => {
-    if (/CSP violation|Content Security Policy/.test(message.text())) problems.push(message.text());
-  });
-  context.on("weberror", (error) => problems.push(error.error().message));
-  context.on("dialog", (dialog) => {
-    problems.push("a dialog opened");
-    dialog.dismiss();
-  });
-  const requests = [];
-  context.on("request", (request) => {
-    requests.push(request.url());
-    // check 3: the token is never in an address.
-    if (request.url().includes(TOKEN)) problems.push("the token is in an address");
-  });
-  const page = await context.newPage();
-  page.requests = requests;
-  await page.goto(base);
-  return page;
-}
-
-async function signedIn(options) {
-  const page = await open(options);
-  await enter(page, TOKEN);
-  await page.locator("#query").waitFor();
-  return page;
-}
-
-async function enter(page, token) {
-  await page.fill("#token", token);
-  await page.press("#token", "Enter");
-}
-
-async function search(page, words) {
-  await page.fill("#query", words);
-  await page.press("#query", "Enter");
-}
-
-async function says(page, selector, text) {
-  await page
-    .waitForFunction(([s, t]) => document.querySelector(s).textContent === t, [selector, text])
-    .catch(async () => assert.equal(await page.textContent(selector), text));
-}
-
-const focused = (page) =>
-  page.evaluate(() => document.activeElement.id || document.activeElement.tagName);
 const focusedName = (page) =>
   page.evaluate(() => document.activeElement.querySelector(".name")?.textContent);
 const storage = (page) => page.evaluate(() => Object.entries(sessionStorage));
@@ -218,17 +39,7 @@ const names = (page) => page.locator("#packs .name").allTextContents();
 const invalid = (page, selector) => page.getAttribute(selector, "aria-invalid");
 const apiRequests = (page) => page.requests.filter((url) => url.includes("/api/"));
 
-const json = (route, status, body) =>
-  route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
 const answerWith = (page, handler) => page.route("**/api/**", handler);
-
-/** The next API request, left unanswered until the test decides. */
-async function hold(page) {
-  let take;
-  const caught = new Promise((resolve) => (take = resolve));
-  await page.route("**/api/**", (route) => take(route), { times: 1 });
-  return () => bounded(caught, "a request to hold");
-}
 
 const fakePacks = (length, from = 1) =>
   Array.from({ length }, (_, i) => ({
