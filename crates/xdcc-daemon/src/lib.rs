@@ -4,6 +4,7 @@ pub mod index;
 pub mod irc;
 mod login;
 pub mod network;
+pub mod offer;
 pub mod search;
 pub mod web;
 
