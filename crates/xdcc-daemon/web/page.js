@@ -696,6 +696,9 @@ function noDownloads(why) {
   return null;
 }
 
+// The data of a download, or its record: crypto.randomUUID() names them.
+const OURS = /^([\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12})(\.json)?$/;
+
 async function openDownloads() {
   // First: an insecure context lacks the storage functions too.
   if (!isSecureContext) {
@@ -712,7 +715,10 @@ async function openDownloads() {
     const root = await navigator.storage.getDirectory();
     const found = await root.getDirectoryHandle("xdcc-downloads", { create: true });
     const ids = new Set();
-    for await (const name of found.keys()) ids.add(name.replace(/\.json$/, ""));
+    for await (const name of found.keys()) {
+      const id = OURS.exec(name)?.[1];
+      if (id) ids.add(id);
+    }
     for (const id of ids) restore(found, id);
     return found;
   } catch {

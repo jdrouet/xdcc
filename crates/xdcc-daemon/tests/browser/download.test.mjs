@@ -1124,3 +1124,17 @@ test("a file above 4 GiB is saved whole", { skip: !large && "XDCC_LARGE is not s
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a file of the storage that is not a download is left alone", async () => {
+  const foreign = ["backup-00000000-0000-4000-8000-000000000001", "notes.txt", "other.json"];
+  const page = await seeded([...foreign.map((name) => [name, "abc"]), [id(1), "abc"]]);
+  await page.goto(base);
+  await says(page, "#downloads-note", INCOMPLETE);
+  // Behind any cleanup that still holds or waits for one of these locks.
+  await page.evaluate(async (names) => {
+    for (const name of names) await navigator.locks.request(name.replace(/\.json$/, ""), () => {});
+  }, foreign);
+
+  assert.deepEqual(await storedNames(page), foreign);
+  assert.equal(await page.locator("#entries li").count(), 0);
+});
