@@ -308,6 +308,14 @@ function fail(download, { code, message, max, size: bytes, free }) {
   paint(download, "failed", text, typeof message === "string" ? clean(message) : "");
 }
 
+// A stored name gets what safe_name does in the daemon before it names a file on the disk.
+const safeName = (name) =>
+  name
+    .split(/[/\\]/)
+    .pop()
+    .replace(/[\p{Cc}\p{Bidi_Control}]/gu, "")
+    .replace(/^[ .]+|[ .]+$/g, "");
+
 async function save(download) {
   try {
     const handle = await (await directory).getFileHandle(download.id);
@@ -320,7 +328,7 @@ async function save(download) {
   }
   const link = element("a");
   link.href = download.url;
-  link.download = download.name;
+  link.download = safeName(download.name) || `pack-${download.number}`;
   link.click();
   paint(download, "asked");
 }
@@ -370,6 +378,7 @@ function showExactSize(download, bytes) {
 // Adds the entry of `download`, the newest first.
 function addEntry(pack, download) {
   download.key = packKey(pack);
+  download.number = pack.number;
   const node = card(pack);
   node.dataset.started = download.started;
   const entry = { node, ...stateLines() };

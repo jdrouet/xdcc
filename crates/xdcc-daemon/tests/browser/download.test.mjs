@@ -1138,3 +1138,20 @@ test("a file of the storage that is not a download is left alone", async () => {
   assert.deepEqual(await storedNames(page), foreign);
   assert.equal(await page.locator("#entries li").count(), 0);
 });
+
+test("a stored name is made safe before saving", async () => {
+  for (const [name, expected] of [
+    ["../x\\\u202Eevil\u0007.txt", "evil.txt"],
+    ["a/...", "pack-7"],
+  ]) {
+    const record = { name, size: 3, network: "example", bot: "ExampleBot", number: 7, started: 1 };
+    const page = await seeded([
+      [id(1), "abc"],
+      [`${id(1)}.json`, JSON.stringify(record)],
+    ]);
+    await page.goto(base);
+    await says(page, ENTRY, COMPLETE);
+
+    assert.equal((await saved(page)).name, expected);
+  }
+});
