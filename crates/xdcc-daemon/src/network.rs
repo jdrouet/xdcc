@@ -158,8 +158,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         // Pending while there is one.
         let mut login = self.network.account.as_ref().map(Login::new);
         let mut channels = Channels::new(&self.network.channels);
+        let mut pace = Pace {
+            until: Instant::now(),
+        };
         loop {
-            let wake = channels.wake();
+            let wake = channels.wake(pace.allowed());
             let confirm_by = login.as_ref().and_then(Login::deadline);
             // Reading comes last, so that a flooding server cannot starve the rest.
             tokio::select! {
@@ -192,7 +195,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     deadline = Instant::now() + PING_LIMIT;
                 }
                 () = sleep_until(wake.unwrap_or(deadline)), if registered.is_some() && login.is_none() && wake.is_some() => {
-                    self.join_due(&mut channels).await?;
+                    self.join_due(&mut channels, &mut pace).await?;
                 }
                 line = self.lines.next() => {
                     let line = line?.ok_or_else(|| {
@@ -226,7 +229,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                             tracing::info!(network = %self.network.name, ?nickname, "registered");
                             deadline = Instant::now() + SILENCE_LIMIT;
                             if login.is_none() {
-                                self.join_due(&mut channels).await?;
+                                self.join_due(&mut channels, &mut pace).await?;
                             }
                         }
                         // Once registered, 437 is about a channel.
@@ -256,14 +259,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         account.is_some_and(|account| account.nickserv.is_none())
     }
 
-    async fn join_due(&mut self, channels: &mut Channels<'_>) -> io::Result<()> {
+    async fn join_due(&mut self, channels: &mut Channels<'_>, pace: &mut Pace) -> io::Result<()> {
         let now = Instant::now();
         for slot in &mut channels.slots {
             if matches!(slot.state, State::Asked(deadline) if deadline <= now) {
                 slot.lose(self.network, "no answer to JOIN");
             }
         }
-        while let Some(channel) = channels.next_join(now) {
+        while let Some(channel) = channels.next_join(now, pace) {
             let name = channel.name.as_str();
             match &channel.key {
                 Some(key) => self.send("JOIN", &[name, key.expose()]).await?,
@@ -447,10 +450,26 @@ impl Slot<'_> {
     }
 }
 
+/// The pacing of what we send unprompted.
+struct Pace {
+    /// Each paced line pushes this one interval further.
+    until: Instant,
+}
+
+impl Pace {
+    /// The earliest time the pacing allows another line.
+    fn allowed(&self) -> Instant {
+        let ahead = JOIN_INTERVAL * (JOIN_BURST - 1);
+        self.until.checked_sub(ahead).unwrap_or(self.until)
+    }
+
+    fn spend(&mut self, now: Instant) {
+        self.until = self.until.max(now) + JOIN_INTERVAL;
+    }
+}
+
 struct Channels<'a> {
     slots: Vec<Slot<'a>>,
-    /// Each `JOIN` pushes this one interval further.
-    paced_until: Instant,
 }
 
 impl<'a> Channels<'a> {
@@ -463,21 +482,11 @@ impl<'a> Channels<'a> {
         };
         Self {
             slots: channels.iter().map(slot).collect(),
-            paced_until: now,
         }
     }
 
-    /// The earliest time the pacing allows another `JOIN`.
-    fn allowed(&self) -> Instant {
-        let ahead = JOIN_INTERVAL * (JOIN_BURST - 1);
-        self.paced_until
-            .checked_sub(ahead)
-            .unwrap_or(self.paced_until)
-    }
-
     /// When there is something to do next.
-    fn wake(&self) -> Option<Instant> {
-        let allowed = self.allowed();
+    fn wake(&self, allowed: Instant) -> Option<Instant> {
         let due = |slot: &Slot| match slot.state {
             State::Waiting(until) => Some(until.max(allowed)),
             State::Asked(deadline) => Some(deadline),
@@ -487,8 +496,8 @@ impl<'a> Channels<'a> {
     }
 
     /// The channel to ask for now, the longest waiting first.
-    fn next_join(&mut self, now: Instant) -> Option<&'a Channel> {
-        if self.allowed() > now {
+    fn next_join(&mut self, now: Instant, pace: &mut Pace) -> Option<&'a Channel> {
+        if pace.allowed() > now {
             return None;
         }
         let (_, slot) = self
@@ -500,7 +509,7 @@ impl<'a> Channels<'a> {
             })
             .min_by_key(|(until, _)| *until)?;
         slot.state = State::Asked(now + JOIN_LIMIT);
-        self.paced_until = self.paced_until.max(now) + JOIN_INTERVAL;
+        pace.spend(now);
         Some(slot.channel)
     }
 
