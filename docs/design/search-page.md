@@ -1,6 +1,6 @@
 # Search page
 
-Design of the first page of the web UI, for issue #8. The project had no design system: the tokens and rules below are its start.
+Design of the first page of the web UI, for issue #8. The project had no design system: the tokens and rules below are its start. [Downloads](downloads.md) builds on them.
 
 **Job:** when I look for a file, I want to search the packs announced on my networks from any computer, so I can tell which bot offers it.
 
@@ -45,7 +45,7 @@ Rules:
 - The input has no `name` and the form has `method="post"`, so the token can't end up in the address even if the script fails.
 - Empty the input once the token is accepted.
 
-"Forget token" needs no confirmation. It cancels the running request, removes the token, empties the search field and removes the results from the page. It acts on this tab only: other open tabs have their own copy.
+"Forget token" needs no confirmation. It cancels the running request, removes the token, empties the search field and removes the results from the page. It acts on this tab only: other open tabs have their own copy. It doesn't touch the [downloads](downloads.md#while-downloads-run).
 
 ## Structure
 
@@ -134,7 +134,7 @@ One result, built with `createElement` and `textContent`:
 </li>
 ```
 
-`role="list"` is needed because Safari drops the list role when the bullets are removed. A result has no action today. A later one can go after the `dl`: don't make the whole result clickable, and don't reserve space for it.
+`role="list"` is needed because Safari drops the list role when the bullets are removed. The [download button](downloads.md#structure) goes after the `dl`. Don't make the whole result clickable.
 
 ## Values
 
@@ -163,7 +163,7 @@ Write messages with `textContent`. Curly braces mark values. Each status element
 | Checking | "Checking the token..." | Stays |
 | Refused | "The daemon refused this token. Check it and try again." | Token input, text selected |
 | Refused during a search | "The daemon no longer accepts this token. Enter it again." | Token input |
-| Forgotten | "Token forgotten in this tab." | Token input |
+| Forgotten | "Token forgotten in this tab." With downloads, see [their text](downloads.md#while-downloads-run) | Token input |
 | Network failure or no answer | "Cannot reach the daemon. Check your connection and try again." | Stays |
 | Other error | "The daemon had a problem. Try again. If it continues, check the logs of the daemon." | Stays |
 | Accepted | Search view | Search input |
@@ -250,7 +250,7 @@ There is no breakpoint. On a 320px wide phone, or at 400% zoom on a 1280px wide 
 
 ## Accessibility
 
-- Everything works with Tab, Shift+Tab, Enter and Space. Tab order in the search view: "Forget token", search input, "Search", "Show more".
+- Everything works with Tab, Shift+Tab, Enter and Space. Tab order in the search view: "Forget token", search input, "Search", "Show more". [Downloads](downloads.md#focus-and-announcements) add their buttons.
 - `li` and `h2` receive the focus from the script only (`tabindex="-1"`).
 - Set `aria-invalid="true"` on the token input when the token is refused, and on the search input for a blank search, `no_words`, `query_too_long` and `too_many_words`. Remove it when the user types. A network or server failure doesn't set it.
 - Errors differ from other messages by their words, not only by colour.
@@ -305,15 +305,15 @@ The page accepts any other status, and an error without JSON, as "Other error": 
 
 ## Security
 
-Send these headers with the page, its CSS and its script:
+Send these headers with the page, its CSS and its scripts:
 
 ```text
-Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types download
 Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
 ```
 
-No inline script, no inline style, no `innerHTML`. The script and the styles are two files next to the HTML. The script calls `preventDefault()` on both forms.
+No inline script, no inline style, no `innerHTML`. The scripts, `page.js` and the [download worker](downloads.md#worker), and the styles are files next to the HTML. The script calls `preventDefault()` on both forms.
 
 ## Acceptance checks
 
