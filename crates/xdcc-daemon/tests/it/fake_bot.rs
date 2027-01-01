@@ -1,8 +1,9 @@
 //! A bot that sends a file over a loopback socket.
 
+use std::io;
 use std::net::SocketAddr;
 
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::digest::{Context, SHA256, digest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use xdcc_daemon::offer::Offer;
@@ -45,6 +46,40 @@ impl FakeBot {
     pub async fn accept(&self) -> TcpStream {
         fake_server::accept(&self.0).await
     }
+}
+
+const PIECE: usize = 64 * 1024;
+
+/// Sends `size` bytes made on the fly and returns their SHA-256. Like real bots, it
+/// reads the ACKs and closes only once the whole file is acknowledged.
+pub async fn send_large(stream: TcpStream, size: u64) -> io::Result<Vec<u8>> {
+    let (mut acks, mut writer) = stream.into_split();
+    let write = async {
+        let mut piece = file(PIECE);
+        let mut hash = Context::new(&SHA256);
+        let mut sent = 0;
+        while sent < size {
+            // Numbered, so that a piece lost, repeated or moved changes the hash.
+            piece[..8].copy_from_slice(&sent.to_be_bytes());
+            let part = &piece[..PIECE.min((size - sent) as usize)];
+            writer.write_all(part).await?;
+            hash.update(part);
+            sent += part.len() as u64;
+        }
+        Ok::<_, io::Error>(hash.finish().as_ref().to_vec())
+    };
+    let acknowledged = async {
+        let mut count = 0_u64;
+        while count < size {
+            // The value wraps past 4 GiB: only the progress since the last one counts.
+            let ack = acks.read_u32().await?;
+            count += u64::from(ack.wrapping_sub(count as u32));
+        }
+        assert_eq!(count, size);
+        Ok::<_, io::Error>(())
+    };
+    let (hash, ()) = tokio::try_join!(write, acknowledged)?;
+    Ok(hash)
 }
 
 /// The same bytes every time, so that a lost or repeated piece shows.

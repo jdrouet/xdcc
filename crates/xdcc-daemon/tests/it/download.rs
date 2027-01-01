@@ -117,7 +117,7 @@ fn ask(address: SocketAddr, path: String) -> JoinHandle<Answer> {
 }
 
 /// Reads the head of a response, leaving the body in the stream.
-async fn head(stream: &mut TcpStream, path: &str) -> Answer {
+pub(crate) async fn head(stream: &mut TcpStream, path: &str) -> Answer {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(stream.read_u8().await.expect("no head"));
@@ -125,7 +125,7 @@ async fn head(stream: &mut TcpStream, path: &str) -> Answer {
     answer(path, std::str::from_utf8(&head).unwrap())
 }
 
-async fn open(address: SocketAddr, path: &str) -> TcpStream {
+pub(crate) async fn open(address: SocketAddr, path: &str) -> TcpStream {
     let mut stream = TcpStream::connect(address).await.unwrap();
     let bearer = format!("Bearer {TOKEN}");
     let request = request("GET", path, Some(&bearer));

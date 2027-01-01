@@ -3,8 +3,9 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest::{Context, SHA256};
 use rusqlite::Connection;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -12,6 +13,8 @@ use tokio::process::Child;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::download::{head, open};
+use crate::fake_bot::{FakeBot, send_large};
 use crate::fake_server::{FakeServer, REAL_LIMIT, accept};
 use crate::temp_dir;
 use crate::web::{TOKEN, answer, get, request, send};
@@ -582,6 +585,227 @@ async fn finishes_a_request_when_stopped() {
     let output = exit(daemon).await;
     assert!(output.status.success(), "{output:?}");
     assert_no_token(output, log).await;
+}
+
+const DOWNLOAD: &str = "/api/download?network=alpha&bot=PackBot&number=1";
+const MIB: u64 = 1024 * 1024;
+
+/// A daemon that indexed a pack of a bot on loopback.
+struct Relay {
+    daemon: Child,
+    server: FakeServer<TcpStream>,
+    address: SocketAddr,
+    log: JoinHandle<String>,
+    dir: PathBuf,
+}
+
+/// Asks the API until the search for `word` finds `file_name`.
+async fn indexed(address: SocketAddr, word: &str, file_name: &str) {
+    let expected = format!("\"file_name\":\"{file_name}\"");
+    let found = async {
+        loop {
+            let answer = get(address, &format!("/api/packs?q={word}")).await;
+            assert_eq!(answer.status, 200, "{}", answer.body);
+            if answer.body.contains(&expected) {
+                break;
+            }
+        }
+    };
+    timeout(REAL_LIMIT, found).await.expect("pack not found");
+}
+
+async fn relay(test: &str) -> Relay {
+    let (listener, config) = network("alpha", "allow_private_addresses = true", "").await;
+    let config = config_file(test, &(WEB.to_owned() + &config));
+    let dir = config.parent().unwrap().to_owned();
+    let mut daemon = spawn(config, &[("XDCC_TEST_TOKEN", TOKEN)]);
+    let (address, log) = web_address(&mut daemon).await;
+    let mut server = join(&listener, "alpha").await;
+    announce(&mut server, "#alpha-one", "#1 1x [1M] one.mkv").await;
+    indexed(address, "one", "one.mkv").await;
+    Relay {
+        daemon,
+        server,
+        address,
+        log,
+        dir,
+    }
+}
+
+impl Relay {
+    /// Downloads a file of `size` bytes. Returns the client, before it read anything,
+    /// and the side of the bot.
+    async fn download(&mut self, size: u64) -> (TcpStream, TcpStream) {
+        let bot = FakeBot::bind().await;
+        let client = open(self.address, DOWNLOAD).await;
+        self.server.expect("PRIVMSG PackBot :XDCC SEND #1").await;
+        let offer = bot.offer_line(size.try_into().unwrap());
+        announce(&mut self.server, "finder", &offer).await;
+        (client, bot.accept().await)
+    }
+
+    /// Stops the daemon and returns everything it logged.
+    async fn stop(self) -> String {
+        let output = terminate(self.daemon, vec![self.server]).await;
+        let log = self.log.await.unwrap();
+        let shown = String::from_utf8(output.stdout).unwrap() + &log;
+        assert!(!shown.contains(TOKEN), "{shown}");
+        log
+    }
+}
+
+/// The line of the log that ends a download.
+fn assert_logged(log: &str, message: &str, fields: &str) {
+    let line = log.lines().find(|line| line.contains(message));
+    let line = line.unwrap_or_else(|| panic!("no {message:?} in {log}"));
+    assert!(line.contains(fields), "{line}");
+}
+
+/// The resident memory of a process, in KiB.
+fn rss(pid: u32) -> u64 {
+    let output = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+async fn read_some(client: &mut TcpStream, buffer: &mut [u8]) -> usize {
+    let read = timeout(REAL_LIMIT, client.read(buffer)).await;
+    read.expect("the download stalled").unwrap()
+}
+
+async fn relays_without_keeping(test: &str, size: u64) {
+    let mut relay = relay(test).await;
+    let pid = relay.daemon.id().unwrap();
+    let start = rss(pid);
+    let since = Instant::now();
+    let (mut client, stream) = relay.download(size).await;
+    let bot = tokio::spawn(send_large(stream, size));
+    let answer = head(&mut client, DOWNLOAD).await;
+    assert_eq!(answer.status, 200);
+    let length = format!("content-length: {size}");
+    assert!(answer.head.contains(&length), "{}", answer.head);
+
+    let mut hash = Context::new(&SHA256);
+    let mut buffer = vec![0; 64 * 1024];
+    let mut received = 0;
+    let mut sample = 16 * MIB;
+    let (mut first, mut max) = (0, start);
+    let mut midway = false;
+    loop {
+        let read = read_some(&mut client, &mut buffer).await;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        received += read as u64;
+        if received >= sample {
+            let now = rss(pid);
+            if first == 0 {
+                first = now;
+            }
+            max = max.max(now);
+            sample += 16 * MIB;
+        }
+        if !midway && received >= size / 2 {
+            midway = true;
+            sync(&mut relay.server).await;
+            announce(&mut relay.server, "#alpha-one", "#2 1x [1M] two.mkv").await;
+            indexed(relay.address, "two", "two.mkv").await;
+        }
+    }
+    let took = since.elapsed();
+
+    assert_eq!(received, size);
+    let sent = timeout(REAL_LIMIT, bot).await.expect("the bot is stuck");
+    assert_eq!(hash.finish().as_ref(), sent.unwrap().unwrap());
+    let growth = max - first;
+    eprintln!("{size} bytes in {took:?}, RSS in KiB: start {start}, max {max}, growth {growth}");
+    assert!(growth < 32 * 1024, "{growth} KiB");
+
+    let mut kept = 0;
+    for entry in fs::read_dir(&relay.dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        assert!(name == "xdcc.toml" || name.starts_with("xdcc.db"), "{name}");
+        kept += entry.metadata().unwrap().len();
+    }
+    assert!(kept < MIB, "{kept}");
+    let log = relay.stop().await;
+    assert_logged(&log, "download complete", &format!("size={size}"));
+}
+
+#[tokio::test]
+async fn relays_a_large_file_without_keeping_it() {
+    relays_without_keeping("large", 256 * MIB).await;
+}
+
+#[tokio::test]
+#[ignore = "relays more than 4 GiB"]
+async fn relays_more_than_4_gib_without_keeping_it() {
+    relays_without_keeping("huge", 4096 * MIB + MIB).await;
+}
+
+#[tokio::test]
+async fn logs_a_download_the_bot_cuts() {
+    let mut relay = relay("cut").await;
+    let (mut client, mut stream) = relay.download(2 * MIB).await;
+    stream.write_all(&vec![0; 1 << 20]).await.unwrap();
+    assert_eq!(head(&mut client, DOWNLOAD).await.status, 200);
+    let mut body = vec![0; 1 << 20];
+    let read = timeout(REAL_LIMIT, client.read_exact(&mut body)).await;
+    read.expect("the download stalled").unwrap();
+
+    drop(stream);
+
+    assert_eq!(read_some(&mut client, &mut body).await, 0);
+    let log = relay.stop().await;
+    assert_logged(&log, "download failed", "received=1048576 size=2097152");
+}
+
+/// `SIGTERM` while a bot is sending, to a reader that takes it all or none of it.
+async fn quits_during_a_download(test: &str, reading: bool) {
+    let mut relay = relay(test).await;
+    let (mut client, stream) = relay.download(4096 * MIB).await;
+    let bot = tokio::spawn(send_large(stream, 4096 * MIB));
+    assert_eq!(head(&mut client, DOWNLOAD).await.status, 200);
+    let mut buffer = vec![0; 64 * 1024];
+    assert!(read_some(&mut client, &mut buffer).await > 0);
+    // A stalled reader keeps its connection open until the daemon is gone.
+    let (reader, stalled) = if reading {
+        let reader = tokio::spawn(async move {
+            // A reset ends it as well as a close.
+            while client.read(&mut buffer).await.is_ok_and(|read| read > 0) {}
+        });
+        (Some(reader), None)
+    } else {
+        (None, Some(client))
+    };
+
+    let log = relay.stop().await;
+
+    assert_logged(&log, "download failed", "size=4294967296");
+    if let Some(reader) = reader {
+        timeout(REAL_LIMIT, reader).await.unwrap().unwrap();
+    }
+    let sent = timeout(REAL_LIMIT, bot).await.expect("the bot is stuck");
+    assert!(sent.unwrap().is_err());
+    drop(stalled);
+}
+
+#[tokio::test]
+async fn quits_on_sigterm_while_relaying() {
+    quits_during_a_download("sigterm-relaying", true).await;
+}
+
+#[tokio::test]
+async fn quits_on_sigterm_with_a_stalled_reader() {
+    quits_during_a_download("sigterm-stalled", false).await;
 }
 
 /// Removes what the image test created, also when it fails.
