@@ -40,6 +40,8 @@ pub struct Network {
     pub password: Option<Secret>,
     pub account: Option<Account>,
     pub channels: Vec<Channel>,
+    /// Lets files come from loopback, private and other non-public addresses.
+    pub allow_private_addresses: bool,
 }
 
 #[derive(Debug)]
@@ -151,6 +153,8 @@ struct RawNetwork {
     password_env: Option<String>,
     password_file: Option<PathBuf>,
     account: Option<RawAccount>,
+    #[serde(default)]
+    allow_private_addresses: bool,
     #[serde(default)]
     channels: Vec<RawChannel>,
 }
@@ -300,6 +304,7 @@ fn network(name: String, raw: RawNetwork) -> Result<Network, ConfigError> {
         password,
         account,
         channels,
+        allow_private_addresses: raw.allow_private_addresses,
     })
 }
 

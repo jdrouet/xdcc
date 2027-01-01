@@ -62,6 +62,18 @@ fn reads_where_to_keep_the_packs() {
     assert_eq!(config.database, std::path::Path::new("made-up/packs.db"));
 }
 
+#[test]
+fn reads_whether_private_addresses_are_allowed() {
+    let dir = temp_dir("config", "private-addresses");
+
+    let config = load(&dir, &network("", "")).unwrap();
+    assert!(!config.networks[0].allow_private_addresses);
+
+    let content = network("allow_private_addresses = true", "");
+    let config = load(&dir, &content).unwrap();
+    assert!(config.networks[0].allow_private_addresses);
+}
+
 /// A valid network with an account table holding `account`.
 fn with_account(extra: &str, account: &str) -> String {
     network(extra, "") + &format!("[networks.alpha.account]\n{account}\n")

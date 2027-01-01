@@ -42,6 +42,7 @@ Each `[networks.NAME]` needs at least one channel. Unknown keys are refused. The
 | `ca_file` | none | PEM certificates to trust instead of the public roots |
 | `password_env` or `password_file` | none | Server password (`PASS`), not the account password |
 | `account` | none | Table, see [Account login](#account-login) |
+| `allow_private_addresses` | `false` | `true` lets the daemon fetch files from loopback, private and other non-public addresses, for local setups |
 
 | Channel key | Default | Meaning |
 | --- | --- | --- |
