@@ -18,6 +18,7 @@ const title = byId("results-title");
 const list = byId("packs");
 const moreStatus = byId("more-status");
 const more = byId("more");
+const downloadsNotice = byId("downloads-notice");
 
 const dates = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" });
 
@@ -296,6 +297,37 @@ async function enterToken() {
     say(tokenStatus, "The daemon had a problem. Try again. If it continues, check the logs of the daemon.", true);
   }
 }
+
+function noDownloads(why) {
+  downloadsNotice.textContent = why;
+  downloadsNotice.hidden = false;
+  return null;
+}
+
+async function openDownloads() {
+  // First: an insecure context lacks the storage functions too.
+  if (!isSecureContext) {
+    return noDownloads(
+      'Downloads need HTTPS. This page was opened without it, so it can only search. Open it with HTTPS or through an SSH tunnel: see "From another machine" in the README.',
+    );
+  }
+  if (!navigator.storage?.getDirectory || !navigator.locks || !window.Worker) {
+    return noDownloads(
+      "This browser cannot store downloads, so this page can only search. Update the browser or use another one.",
+    );
+  }
+  try {
+    const root = await navigator.storage.getDirectory();
+    return await root.getDirectoryHandle("xdcc-downloads", { create: true });
+  } catch {
+    return noDownloads(
+      "The browser refused to store downloads, so this page can only search. If this is a private window, try a normal one.",
+    );
+  }
+}
+
+// The directory of the downloads, or null when this page cannot download.
+const downloads = openDownloads();
 
 tokenForm.addEventListener("submit", (event) => {
   event.preventDefault();

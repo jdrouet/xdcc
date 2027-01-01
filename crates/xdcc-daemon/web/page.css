@@ -96,6 +96,12 @@ button[aria-disabled="true"] { color: var(--muted); cursor: default; }
 
 .hint { color: var(--muted); font-size: 0.875rem; }
 .error { color: var(--error); }
+.notice {
+  margin: 0 0 var(--space-6);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
 p:empty { margin: 0; }
 
 ul {
