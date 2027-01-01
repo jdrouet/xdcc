@@ -316,6 +316,9 @@ test("checks 10 and 11: everything with the keyboard only", async () => {
 
   await press("End");
   await page.waitForFunction(() => window.scrollY > 0);
+  // Past the "Download" button of each result.
+  for (let i = 0; i < 50; i += 1) await press("Tab");
+  await visiblyFocused("BUTTON");
   await press("Tab");
   await visiblyFocused("more");
   await press("Enter");
@@ -323,6 +326,7 @@ test("checks 10 and 11: everything with the keyboard only", async () => {
   await visiblyFocused("LI");
   assert.equal(await focusedName(page), "Lengthy.File.051.mkv");
 
+  for (let i = 0; i < 50; i += 1) await press("Shift+Tab");
   for (const expected of ["BUTTON", "query", "forget"]) {
     await press("Shift+Tab");
     await visiblyFocused(expected);

@@ -19,6 +19,9 @@ const list = byId("packs");
 const moreStatus = byId("more-status");
 const more = byId("more");
 const downloadsNotice = byId("downloads-notice");
+const downloadsSection = byId("downloads");
+const downloadsNote = byId("downloads-note");
+const entries = byId("entries");
 
 const dates = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" });
 
@@ -27,6 +30,58 @@ let token = sessionStorage.getItem(KEY);
 let pending = null;
 // The words and the cursor of the results on the page.
 let shown = null;
+// The downloads that have an entry.
+const kept = new Set();
+
+// The only script a worker may be made of.
+const workerScript =
+  window.trustedTypes?.createPolicy("download", { createScriptURL: () => "download.js" }).createScriptURL("") ??
+  "download.js";
+
+const STATES = {
+  waiting: "Asking the bot for the file. The answer can take 2 minutes. Keep this page open.",
+  running: "Downloading. Keep this page open: closing it stops the download, and the partial file is lost.",
+  complete:
+    "Complete. Save it to keep it: the browser may delete its copy. Saving needs the same room again on your disk.",
+  asked:
+    "The browser was asked to save this file. This page cannot see when it is done: look at the downloads of the browser, and keep this page open until then.",
+  gone: "This file is no longer in the browser storage. Another tab or the browser may have removed it.",
+};
+const CUT =
+  "The connection closed before the end of the file. This page cannot know why: it can be the bot, the daemon or your connection. The logs of the daemon may say more.";
+const DELETED = "The partial file was deleted.";
+const UNKNOWN = "The daemon could not start the download. Try again. If it continues, check the logs of the daemon.";
+// A Map, as the code comes from outside.
+const FAILURES = new Map([
+  ["invalid_pack", "The daemon cannot read this request. Search again and retry."],
+  ["401", "The daemon no longer accepts this token. Enter it again, then start the download again."],
+  ["unknown_pack", "This pack is no longer in the index. Search again."],
+  [
+    "bot_busy",
+    "This bot is busy with another download, or a request to it was given up less than 30 seconds ago. Each bot sends one file at a time. Try again later.",
+  ],
+  ["bot_offline", "The bot is not on the network. Try again later, or choose another bot."],
+  ["no_such_pack", "The bot says that this pack does not exist. Its list may have changed."],
+  [
+    "bot_queued",
+    "The bot has no free place and put the request in its queue. The daemon cannot wait there, so it left the queue. Try again later.",
+  ],
+  ["bot_refused", "The request was refused. Try again later, or choose another bot."],
+  ["offer_refused", "The bot offered the file in a way that the daemon does not support. Choose another bot."],
+  ["address_refused", "The bot gave a private address, and the daemon does not connect to those. Choose another bot."],
+  ["transfer_failed", "The daemon could not get the file from the bot. Wait 30 seconds and try again, or choose another bot."],
+  ["network_down", "The daemon is not connected to this network. Try again in a few minutes."],
+  ["unavailable", "The index is too busy to answer. Try again."],
+  ["bot_silent", "The bot did not offer the file within 60 seconds. Wait 30 seconds and try again, or choose another bot."],
+  ["unreachable", "Cannot reach the daemon, or it stopped before answering. Check your connection and try again."],
+  [
+    "no_size",
+    "The size of the file is missing, so this page could not tell if it is complete. If the daemon is behind a proxy, turn off its compression for downloads.",
+  ],
+  ["cut", `${CUT} ${DELETED}`],
+  ["full", `The browser storage is full. Remove stored files from the browser, or free some space on this disk. ${DELETED}`],
+  ["write", `The browser could not write the file. ${DELETED}`],
+]);
 
 // Names come from bots: no invisible or direction-changing character reaches the page.
 const clean = (name) =>
@@ -79,8 +134,7 @@ const isPage = ({ status, body }) =>
   body.packs.every(isPack) &&
   (body.next === null || typeof body.next === "string");
 
-function size(bytes) {
-  if (bytes === 0) return "unknown";
+function amount(bytes) {
   const units = ["KB", "MB", "GB", "TB"];
   let value = bytes / 1024;
   let unit = 0;
@@ -88,8 +142,10 @@ function size(bytes) {
     value /= 1024;
     unit += 1;
   }
-  return `about ${Math.round(value * 10) / 10} ${units[unit]}`;
+  return `${Math.round(value * 10) / 10} ${units[unit]}`;
 }
+
+const size = (bytes) => (bytes === 0 ? "unknown" : `about ${amount(bytes)}`);
 
 function element(tag, ...children) {
   const node = document.createElement(tag);
@@ -97,25 +153,172 @@ function element(tag, ...children) {
   return node;
 }
 
-function item(pack) {
+function button(label, action) {
+  const node = element("button", label);
+  node.type = "button";
+  node.addEventListener("click", action);
+  return node;
+}
+
+// What a result and an entry show of a pack.
+function card(pack, ...more) {
   const file = element("bdi", clean(pack.file_name));
   // A right to left name must not move its extension to the left.
   file.dir = "ltr";
   const name = element("p", file);
   name.className = "name";
-  const seen = new Date(pack.last_seen * 1000);
-  const time = element("time", dates.format(seen));
-  time.dateTime = seen.toISOString();
   const details = [
     ["Size", size(pack.approximate_size)],
     ["Bot", element("bdi", clean(pack.bot))],
     ["Network", pack.network],
     ["Pack", `#${pack.number}`],
-    ["Last seen", time],
+    ...more,
   ].map(([term, value]) => element("div", element("dt", term), element("dd", value)));
   const node = element("li", name, element("dl", ...details));
   node.tabIndex = -1;
   return node;
+}
+
+function stateLines() {
+  const state = element("p");
+  state.className = "state";
+  const said = element("bdi");
+  const answer = element("p", 'Received from IRC: "', said, '"');
+  answer.className = "answer";
+  answer.hidden = true;
+  return { state, answer, said };
+}
+
+function field(...buttons) {
+  const node = element("div", ...buttons);
+  node.className = "field";
+  return node;
+}
+
+function item(pack) {
+  const seen = new Date(pack.last_seen * 1000);
+  const time = element("time", dates.format(seen));
+  time.dateTime = seen.toISOString();
+  const node = card(pack, ["Last seen", time]);
+  const result = { ...stateLines(), download: null };
+  result.button = button("Download", (event) => {
+    // The second click of a double click.
+    if (event.detail > 1) return;
+    const { download } = result;
+    if (download === null || isOver(download)) {
+      startDownload(pack, result);
+    } else {
+      download.entry.node.focus();
+    }
+  });
+  node.append(field(result.button), result.state, result.answer);
+  return node;
+}
+
+const isOver = ({ state }) => state === "failed" || state === "gone";
+
+function write(lines, download) {
+  lines.state.textContent = download?.text ?? "";
+  lines.state.classList.toggle("error", download !== null && isOver(download));
+  lines.answer.hidden = !download?.message;
+  lines.said.textContent = download?.message ?? "";
+}
+
+// Shows the state in the entry and in the result that started the download.
+function paint(download, state, text = STATES[state], message = "") {
+  Object.assign(download, { state, text, message });
+  const { entry, result } = download;
+  write(entry, download);
+  entry.save.hidden = state !== "complete" && state !== "asked";
+  entry.dismiss.hidden = !isOver(download);
+  if (result.download === download) {
+    write(result, download);
+    result.button.textContent = isOver(download) ? "Download" : "Show in Downloads";
+  }
+}
+
+function forgetDownload(download) {
+  kept.delete(download);
+  download.entry.node.remove();
+  const { result } = download;
+  if (result.download === download) {
+    result.download = null;
+    write(result, null);
+    result.button.textContent = "Download";
+  }
+  downloadsNote.textContent = kept.size === 0 ? "No downloads in this browser." : "";
+}
+
+function fail(download, { code, message, max }) {
+  let text = FAILURES.get(code) ?? UNKNOWN;
+  if (code === "too_many_downloads") {
+    text = Number.isFinite(max)
+      ? `The daemon already runs ${max} downloads, its limit. Wait until one ends.`
+      : "The daemon already runs as many downloads as it can.";
+  }
+  paint(download, "failed", text, typeof message === "string" ? clean(message) : "");
+}
+
+async function save(download) {
+  try {
+    const handle = await (await directory).getFileHandle(download.id);
+    const file = await handle.getFile();
+    // Never a type the browser would open: the address belongs to the origin of the page.
+    download.url ??= URL.createObjectURL(file.slice(0, file.size, "application/octet-stream"));
+  } catch {
+    paint(download, "gone");
+    return;
+  }
+  const link = element("a");
+  link.href = download.url;
+  link.download = download.name;
+  link.click();
+  paint(download, "asked");
+}
+
+function startDownload(pack, result) {
+  const key = JSON.stringify([pack.network, pack.bot, pack.number]);
+  for (const old of kept) {
+    if (old.key === key && isOver(old)) forgetDownload(old);
+  }
+  const download = { id: crypto.randomUUID(), key, result };
+  const node = card(pack);
+  const entry = { node, ...stateLines() };
+  entry.save = button("Save to disk", () => save(download));
+  entry.dismiss = button("Dismiss", () => forgetDownload(download));
+  node.append(entry.state, entry.answer, field(entry.save, entry.dismiss));
+  download.entry = entry;
+  result.download = download;
+  kept.add(download);
+  entries.prepend(node);
+  downloadsNote.textContent = "";
+  downloadsSection.hidden = false;
+  paint(download, "waiting");
+
+  const bearer = token;
+  const worker = new Worker(workerScript);
+  worker.onerror = () => {
+    worker.terminate();
+    fail(download, { code: "unreachable" });
+  };
+  worker.onmessage = ({ data }) => {
+    if (data.state === "running") {
+      download.name = data.name;
+      node.querySelector(".name bdi").textContent = clean(data.name);
+      node.querySelector("dd").textContent = `${amount(data.size)} (${data.size.toLocaleString("en-GB")} bytes)`;
+      paint(download, "running");
+      return;
+    }
+    worker.terminate();
+    if (data.state === "complete") {
+      paint(download, "complete");
+      return;
+    }
+    fail(download, data);
+    if (data.code === "401" && token === bearer) expired();
+  };
+  const { network, bot, number } = pack;
+  worker.postMessage({ id: download.id, token: bearer, pack: { network, bot, number } });
 }
 
 function heading() {
@@ -327,7 +530,9 @@ async function openDownloads() {
 }
 
 // The directory of the downloads, or null when this page cannot download.
-const downloads = openDownloads();
+const directory = openDownloads();
+// A class, so that results have their final height as soon as they are added.
+directory.then((found) => document.body.classList.toggle("can-download", found !== null));
 
 tokenForm.addEventListener("submit", (event) => {
   event.preventDefault();

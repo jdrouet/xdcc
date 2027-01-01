@@ -49,7 +49,7 @@ const SEARCH_LIMIT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
     connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; \
-    require-trusted-types-for 'script'";
+    require-trusted-types-for 'script'; trusted-types download";
 
 /// The files of the page, served without a token.
 fn file(path: &str) -> Option<(&'static str, &'static str)> {
@@ -62,6 +62,10 @@ fn file(path: &str) -> Option<(&'static str, &'static str)> {
         "/page.js" => (
             "text/javascript; charset=utf-8",
             include_str!("../web/page.js"),
+        ),
+        "/download.js" => (
+            "text/javascript; charset=utf-8",
+            include_str!("../web/download.js"),
         ),
         _ => return None,
     })

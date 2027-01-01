@@ -1,10 +1,31 @@
 // Downloads in a real browser, as designed in docs/design/downloads.md.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import { TOKEN, base, enter, open, says, search, signedIn, start } from "./harness.mjs";
+import { TOKEN, base, bounded, enter, json, offer, open, says, search, signedIn, start } from "./harness.mjs";
 
-start({ packs: { ExampleBot: [["45M", "Made-up.File.tar"]] } });
+// A bot gives one file at a time, and stays reserved after a failure: one per download.
+const FILES = {
+  HtmlBot: "made up page.html",
+  ExeBot: "made up setup.exe",
+  AccentBot: "made up été à Noël.mkv",
+  CutBot: "made up cut.bin",
+  SilentBot: "made up silent.bin",
+  SlowBot: "made up slow.bin",
+  FullBot: "made up full.bin",
+};
+
+start({
+  packs: {
+    ExampleBot: [["45M", "Made-up.File.tar"]],
+    ...Object.fromEntries(Object.entries(FILES).map(([bot, name]) => [bot, [["1M", name]]])),
+  },
+});
 
 const HTTPS =
   'Downloads need HTTPS. This page was opened without it, so it can only search. Open it with HTTPS or through an SSH tunnel: see "From another machine" in the README.';
@@ -25,8 +46,8 @@ test("without a secure context the page says so and still searches", async () =>
     assert.equal(await page.locator("#token-view").isVisible(), true);
 
     await enter(page, TOKEN);
-    await search(page, "made");
-    await says(page, "#results-title", '1 pack for "made"');
+    await search(page, "made tar");
+    await says(page, "#results-title", '1 pack for "made tar"');
     assert.equal(await notice(page).isVisible(), true);
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -53,6 +74,9 @@ for (const [name, text, breakIt] of broken) {
 
     await says(page, "#downloads-notice", text);
     assert.equal(await notice(page).isVisible(), true);
+    await search(page, "made tar");
+    await says(page, "#results-title", '1 pack for "made tar"');
+    assert.equal(await page.getByRole("button", { name: "Download", exact: true }).count(), 0);
   });
 }
 
@@ -67,4 +91,331 @@ test("on loopback the storage opens without a notice", async () => {
     );
   });
   assert.equal(await notice(page).isVisible(), false);
+});
+
+const MIB = 1024 * 1024;
+const DELETED = "The partial file was deleted.";
+const WAITING = "Asking the bot for the file. The answer can take 2 minutes. Keep this page open.";
+const RUNNING = "Downloading. Keep this page open: closing it stops the download, and the partial file is lost.";
+const COMPLETE =
+  "Complete. Save it to keep it: the browser may delete its copy. Saving needs the same room again on your disk.";
+const ASKED =
+  "The browser was asked to save this file. This page cannot see when it is done: look at the downloads of the browser, and keep this page open until then.";
+const GONE = "This file is no longer in the browser storage. Another tab or the browser may have removed it.";
+const CUT = `The connection closed before the end of the file. This page cannot know why: it can be the bot, the daemon or your connection. The logs of the daemon may say more. ${DELETED}`;
+const UNREACHABLE = "Cannot reach the daemon, or it stopped before answering. Check your connection and try again.";
+const UNKNOWN = "The daemon could not start the download. Try again. If it continues, check the logs of the daemon.";
+const NO_SIZE =
+  "The size of the file is missing, so this page could not tell if it is complete. If the daemon is behind a proxy, turn off its compression for downloads.";
+
+const RESULT = "#packs .state";
+const ENTRY = "#entries li:first-child .state";
+const press = (page, name) => page.getByRole("button", { name, exact: true }).click();
+
+/** Signs in and finds the pack of `words`. */
+async function found(words, options) {
+  const page = await open(options);
+  await enter(page, TOKEN);
+  await search(page, words);
+  await says(page, "#results-title", `1 pack for "${words}"`);
+  return page;
+}
+
+/** The names and sizes of the stored files. */
+const files = (page) =>
+  page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads");
+    const sizes = {};
+    for await (const [name, handle] of directory.entries()) sizes[name] = (await handle.getFile()).size;
+    return sizes;
+  });
+
+const hasBytes = (page, least) =>
+  page.waitForFunction(async (least) => {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle("xdcc-downloads");
+    for await (const handle of directory.values()) {
+      if ((await handle.getFile()).size >= least) return true;
+    }
+    return false;
+  }, least);
+
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+/** Bytes that differ from one block to the next, so that a misplaced one changes the hash. */
+function bytes(length, from = 0) {
+  const data = Buffer.alloc(length);
+  for (let at = 0; at + 4 <= length; at += 4) data.writeUInt32LE((from + at) >>> 0, at);
+  return data;
+}
+
+async function saved(page) {
+  const [download] = await Promise.all([page.waitForEvent("download"), press(page, "Save to disk")]);
+  return { name: download.suggestedFilename(), data: await readFile(await bounded(download.path(), "the saved file")) };
+}
+
+for (const [bot, words, content, persistent] of [
+  ["HtmlBot", "made up page", Buffer.from("<script>alert(1)</script>\n".repeat(8000)), true],
+  ["ExeBot", "made up setup", bytes(300_000), false],
+  ["AccentBot", "made up été", bytes(200_000), false],
+]) {
+  test(`a saved file has the bytes and the name the bot sent: ${FILES[bot]}`, async (t) => {
+    const profile = persistent ? await mkdtemp(join(tmpdir(), "xdcc-profile-")) : undefined;
+    if (profile) t.after(() => rm(profile, { recursive: true, force: true }));
+    const page = await found(words, { profile });
+    const half = content.length / 2;
+    const connected = offer(bot, FILES[bot], content.length);
+    await press(page, "Download");
+    await says(page, ENTRY, WAITING);
+    const socket = await connected;
+    socket.write(content.subarray(0, half));
+
+    await says(page, ENTRY, RUNNING);
+    await says(page, RESULT, RUNNING);
+    await hasBytes(page, 1);
+    socket.write(content.subarray(half));
+    await says(page, ENTRY, COMPLETE);
+    await says(page, RESULT, COMPLETE);
+    await says(
+      page,
+      "#entries dd",
+      `${Math.round((content.length / 1024) * 10) / 10} KB (${content.length.toLocaleString("en-GB")} bytes)`,
+    );
+
+    const stored = await files(page);
+    const [record, data] = Object.keys(stored).sort((a) => (a.endsWith(".json") ? -1 : 1));
+    assert.equal(record, `${data}.json`);
+    assert.equal(stored[data], content.length);
+    const text = await page.evaluate(async (name) => {
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle("xdcc-downloads");
+      return (await (await directory.getFileHandle(name)).getFile()).text();
+    }, record);
+    const { started, ...rest } = JSON.parse(text);
+    assert.deepEqual(rest, { name: FILES[bot], size: content.length, network: "example", bot, number: 1 });
+    assert.ok(started > 0 && !text.includes(TOKEN));
+
+    const pages = page.context().pages().length;
+    const file = await saved(page);
+    assert.equal(file.name, FILES[bot]);
+    assert.equal(sha256(file.data), sha256(content));
+    await says(page, ENTRY, ASKED);
+    assert.equal(page.context().pages().length, pages);
+
+    await press(page, "Show in Downloads");
+    assert.equal(await page.evaluate(() => document.activeElement.matches("#entries li")), true);
+
+    await page.evaluate(async (name) => {
+      const root = await navigator.storage.getDirectory();
+      await (await root.getDirectoryHandle("xdcc-downloads")).removeEntry(name);
+    }, data);
+    await press(page, "Save to disk");
+    await says(page, ENTRY, GONE);
+    await says(page, RESULT, GONE);
+    await press(page, "Dismiss");
+    await says(page, "#downloads-note", "No downloads in this browser.");
+    await says(page, RESULT, "");
+    await page.getByRole("button", { name: "Download", exact: true }).waitFor();
+    // Its files are on the disk until the profile goes.
+    if (persistent) await page.context().close();
+  });
+}
+
+test("a cut transfer is never complete and leaves no file", async () => {
+  const page = await found("made up cut");
+  const connected = offer("CutBot", FILES.CutBot, MIB);
+  await press(page, "Download");
+  const socket = await connected;
+  socket.write(bytes(MIB / 2));
+  await hasBytes(page, 1);
+
+  socket.destroy();
+
+  await says(page, ENTRY, CUT);
+  await says(page, RESULT, CUT);
+  assert.deepEqual(await files(page), {});
+  assert.equal(await page.getByRole("button", { name: "Save to disk" }).count(), 0);
+});
+
+/** Runs `code` in each worker, before the script of the page. */
+const inWorker = (page, code) =>
+  page.route("**/download.js", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: `${code}\n${await response.text()}` });
+  });
+
+test("180 seconds without a byte or an answer end a download", async () => {
+  const page = await found("made up silent");
+  // The limit is short once the daemon has answered, or from the start.
+  const short = (from) => `let limit = ${from};
+    const timer = setTimeout, ask = fetch;
+    self.setTimeout = (run, delay) => timer(run, delay === 180000 ? limit : delay);
+    self.fetch = (...request) => ask(...request).then((response) => ((limit = 200), response));`;
+  await inWorker(page, short(180000));
+  const connected = offer("SilentBot", FILES.SilentBot, MIB);
+  await press(page, "Download");
+  (await connected).write(bytes(MIB / 2));
+  await says(page, ENTRY, CUT);
+  assert.deepEqual(await files(page), {});
+
+  await page.unrouteAll();
+  await inWorker(page, short(200));
+  await page.route("**/api/download*", () => {});
+  await press(page, "Download");
+  await says(page, ENTRY, UNREACHABLE);
+});
+
+test("a slow disk slows the bot down", async () => {
+  const page = await found("made up slow");
+  await inWorker(
+    page,
+    `const write = FileSystemSyncAccessHandle.prototype.write;
+    let held = false;
+    FileSystemSyncAccessHandle.prototype.write = function (...given) {
+      if (!held) {
+        held = true;
+        const gate = new XMLHttpRequest();
+        gate.open("GET", "gate", false);
+        gate.send();
+      }
+      return write.apply(this, given);
+    };`,
+  );
+  let release;
+  const gate = new Promise((caught) => page.route("**/gate", caught));
+  void gate.then((route) => (release = () => route.fulfill({ body: "" })));
+  const length = 64 * MIB;
+  const hash = createHash("sha256");
+  const connected = offer("SlowBot", FILES.SlowBot, length);
+  await press(page, "Download");
+  const socket = await connected;
+  const sending = (async () => {
+    for (let at = 0; at < length; at += MIB) {
+      const block = bytes(MIB, at);
+      hash.update(block);
+      if (!socket.write(block)) await once(socket, "drain");
+    }
+  })();
+  await bounded(gate, "the first write");
+
+  // The count stands still over many round trips to the daemon.
+  let acked = 0;
+  for (let still = 0; still < 100; still += 1) {
+    await fetch(`${base}/api/token`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (socket.acked !== acked) [acked, still] = [socket.acked, 0];
+  }
+  assert.ok(acked < length / 2, `${acked} bytes received`);
+
+  await release();
+  await bounded(sending, "the bot to send everything");
+  await says(page, ENTRY, COMPLETE);
+  const file = await saved(page);
+  assert.equal(sha256(file.data), hash.digest("hex"));
+});
+
+test("a full storage ends the download and stops the bot", async () => {
+  const page = await found("made up full");
+  const length = 64 * MIB;
+  const connected = offer("FullBot", FILES.FullBot, length);
+  await press(page, "Download");
+  const socket = await connected;
+  socket.write(bytes(MIB));
+  await hasBytes(page, MIB / 2);
+  const session = await page.context().newCDPSession(page);
+  await session.send("Storage.overrideQuotaForOrigin", { origin: base, quotaSize: 2 * MIB });
+  // The daemon may reset it, which `once` would take for a failure.
+  const closed = new Promise((done) => socket.once("close", done));
+
+  // As a real bot does, it goes on sending: the daemon sees that the page gave up when it next writes.
+  let sent = MIB;
+  const send = () => {
+    while (sent < length / 2 && !socket.destroyed) {
+      sent += MIB;
+      if (!socket.write(bytes(MIB))) return void socket.once("drain", send);
+    }
+  };
+  send();
+
+  await says(
+    page,
+    ENTRY,
+    `The browser storage is full. Remove stored files from the browser, or free some space on this disk. ${DELETED}`,
+  );
+  await bounded(closed, "the bot connection to close");
+  assert.deepEqual(await files(page), {});
+});
+
+test("each failure has its text", async () => {
+  const page = await found("made up file");
+  const refusal = (status, error, text, more) => [(route) => json(route, status, { error, ...more }), text];
+  const cases = [
+    refusal(400, "invalid_pack", "The daemon cannot read this request. Search again and retry."),
+    refusal(404, "unknown_pack", "This pack is no longer in the index. Search again."),
+    refusal(
+      409,
+      "bot_busy",
+      "This bot is busy with another download, or a request to it was given up less than 30 seconds ago. Each bot sends one file at a time. Try again later.",
+    ),
+    refusal(502, "bot_offline", "The bot is not on the network. Try again later, or choose another bot."),
+    refusal(502, "no_such_pack", "The bot says that this pack does not exist. Its list may have changed."),
+    refusal(
+      502,
+      "bot_queued",
+      "The bot has no free place and put the request in its queue. The daemon cannot wait there, so it left the queue. Try again later.",
+    ),
+    refusal(502, "bot_refused", "The request was refused. Try again later, or choose another bot."),
+    refusal(502, "offer_refused", "The bot offered the file in a way that the daemon does not support. Choose another bot."),
+    refusal(502, "address_refused", "The bot gave a private address, and the daemon does not connect to those. Choose another bot."),
+    refusal(502, "transfer_failed", "The daemon could not get the file from the bot. Wait 30 seconds and try again, or choose another bot."),
+    refusal(503, "network_down", "The daemon is not connected to this network. Try again in a few minutes."),
+    refusal(503, "too_many_downloads", "The daemon already runs 8 downloads, its limit. Wait until one ends.", { max: 8 }),
+    refusal(503, "too_many_downloads", "The daemon already runs as many downloads as it can.", { max: "8" }),
+    refusal(503, "unavailable", "The index is too busy to answer. Try again."),
+    refusal(504, "bot_silent", "The bot did not offer the file within 60 seconds. Wait 30 seconds and try again, or choose another bot."),
+    refusal(500, "internal", UNKNOWN),
+    refusal(502, "made_up_code", UNKNOWN),
+    refusal(502, "constructor", UNKNOWN),
+    // Codes the page has for what it sees itself.
+    ...["401", "unreachable", "no_size", "cut", "full", "write"].map((code) => refusal(502, code, UNKNOWN)),
+    [(route) => route.fulfill({ status: 502, contentType: "text/html", body: "<h1>Bad gateway</h1>" }), UNKNOWN],
+    [(route) => route.abort(), UNREACHABLE],
+    [(route) => route.fulfill({ status: 200, headers: { "Content-Encoding": "identity" }, body: "abc" }), NO_SIZE],
+  ];
+  for (const [answer, text] of cases) {
+    await page.route("**/api/download*", answer);
+    await press(page, "Download");
+    await says(page, ENTRY, text);
+    await says(page, RESULT, text);
+    assert.equal(await page.locator("#entries li").count(), 1);
+    await page.unrouteAll();
+  }
+
+  await page.route("**/api/download*", (route) =>
+    json(route, 502, { error: "bot_refused", message: "<img src=x>\u202Eslots" }),
+  );
+  await press(page, "Download");
+  await says(page, "#entries .answer", 'Received from IRC: "<img src=x>\uFFFDslots"');
+  assert.equal(await page.locator("#entries img, #packs img").count(), 0);
+  await page.unrouteAll();
+
+  await inWorker(
+    page,
+    `FileSystemSyncAccessHandle.prototype.write = () => { throw new DOMException("no", "InvalidStateError"); };`,
+  );
+  await page.route("**/api/download*", (route) => route.fulfill({ status: 200, body: "abc" }));
+  await press(page, "Download");
+  await says(page, ENTRY, `The browser could not write the file. ${DELETED}`);
+  assert.equal(await page.locator("#entries .answer").isVisible(), false);
+  assert.deepEqual(await files(page), {});
+  await page.unrouteAll();
+
+  await page.route("**/api/download*", (route) => json(route, 401, { error: "invalid_token" }));
+  await press(page, "Download");
+  await says(page, ENTRY, "The daemon no longer accepts this token. Enter it again, then start the download again.");
+  await says(page, "#token-status", "The daemon no longer accepts this token. Enter it again.");
+  assert.equal(await page.locator("#downloads").isVisible(), true);
 });

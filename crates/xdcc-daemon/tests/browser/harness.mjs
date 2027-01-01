@@ -22,8 +22,44 @@ export let base;
 let irc, daemon, dir, browser;
 let contexts = [];
 export const problems = [];
+const offers = new Map();
+const transfers = new Set();
 
-function bounded(promise, what) {
+/**
+ * Makes `bot` offer `name` to its next request. Resolves to the connection of the daemon,
+ * whose `acked` is the last count it sent back.
+ */
+export function offer(bot, name, length) {
+  return bounded(
+    new Promise((connected) => offers.set(bot, { name, length, connected })),
+    `the daemon to connect to ${bot}`,
+  );
+}
+
+function sendFile(bot, send) {
+  const { name, length, connected } = offers.get(bot);
+  offers.delete(bot);
+  const server = createServer((socket) => {
+    server.close();
+    transfers.add(socket);
+    socket.acked = 0;
+    let rest = Buffer.alloc(0);
+    socket.on("error", () => {});
+    socket.on("data", (data) => {
+      rest = Buffer.concat([rest, data]);
+      const whole = rest.length - (rest.length % 4);
+      if (whole > 0) socket.acked = rest.readUInt32BE(whole - 4);
+      rest = rest.subarray(whole);
+    });
+    connected(socket);
+  });
+  server.listen(0, "127.0.0.1", () =>
+    // 2130706433 is 127.0.0.1.
+    send(`:${bot}!b@host.example PRIVMSG finder :\u0001DCC SEND "${name}" 2130706433 ${server.address().port} ${length}\u0001`),
+  );
+}
+
+export function bounded(promise, what) {
   let timer;
   const late = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`timed out: ${what}`)), LIMIT);
@@ -43,6 +79,9 @@ function fakeIrc(announced) {
       if (command === "USER") send(":irc.example 001 finder :Welcome");
       if (command === "PING") send(`PONG ${argument}`);
       if (command === "QUIT") socket.end();
+      if (command === "PRIVMSG" && offers.has(argument) && line.includes(" :XDCC SEND #")) {
+        sendFile(argument, send);
+      }
       if (command === "JOIN") {
         send(":finder!f@host.example JOIN #made-up");
         for (const [bot, list] of announced) {
@@ -111,6 +150,7 @@ host = "127.0.0.1"
 port = ${irc.address().port}
 tls = false
 nickname = "finder"
+allow_private_addresses = true
 [[networks.example.channels]]
 name = "#made-up"
 `,
@@ -140,13 +180,18 @@ name = "#made-up"
   afterEach(async () => {
     await Promise.all(contexts.map((context) => context.close()));
     contexts = [];
+    for (const socket of transfers) socket.destroy();
+    transfers.clear();
     assert.deepEqual(problems.splice(0), []);
   });
 }
 
-/** A tab of its own, on the token view. */
-export async function open(options = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, ...options });
+/** A tab of its own, on the token view. A `profile` directory keeps its files on the disk. */
+export async function open({ profile, ...options } = {}) {
+  const settings = { viewport: { width: 1280, height: 800 }, ...options };
+  const context = profile
+    ? await chromium.launchPersistentContext(profile, settings)
+    : await browser.newContext(settings);
   contexts.push(context);
   context.setDefaultTimeout(LIMIT);
   await context.addInitScript(() => {

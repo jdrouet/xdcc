@@ -89,7 +89,7 @@ pub fn answer(path: &str, response: &str) -> Answer {
     for header in [
         "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; \
          connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; \
-         require-trusted-types-for 'script'",
+         require-trusted-types-for 'script'; trusted-types download",
         "referrer-policy: no-referrer",
         "x-content-type-options: nosniff",
     ] {
@@ -176,6 +176,7 @@ async fn serves_the_page_without_a_token() {
         ("/", "text/html", "<!doctype html>"),
         ("/page.css", "text/css", ":root {"),
         ("/page.js", "text/javascript", "\"use strict\";"),
+        ("/download.js", "text/javascript", "\"use strict\";"),
     ] {
         let answer = call(&web, "GET", path, None).await;
 
@@ -198,14 +199,16 @@ async fn keeps_the_page_free_of_inline_code_and_markup_injection() {
     for inline in ["<style", "style=", " onclick=", " onsubmit=", " onload="] {
         assert!(!html.contains(inline), "{inline}");
     }
-    let script = call(&web, "GET", "/page.js", None).await.body;
-    for sink in [
-        "innerHTML",
-        "outerHTML",
-        "insertAdjacentHTML",
-        "document.write",
-    ] {
-        assert!(!script.contains(sink), "{sink}");
+    for path in ["/page.js", "/download.js"] {
+        let script = call(&web, "GET", path, None).await.body;
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!script.contains(sink), "{path}: {sink}");
+        }
     }
 }
 
