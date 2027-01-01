@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use xdcc_daemon::offer::{Offer, OfferError, is_public, safe_name};
+use xdcc_daemon::offer::{Offer, OfferError, is_public, parse_accept, safe_name};
 
 /// 203.0.114.10, a public address, as a number.
 const PUBLIC: &str = "3405804042";
@@ -253,4 +253,31 @@ fn cuts_long_names_between_characters() {
     assert_eq!(safe_name(&odd), Some(format!("a{}", "\u{e9}".repeat(99))));
     let dot_at_the_cut = format!("{}. tail", "a".repeat(198));
     assert_eq!(safe_name(&dot_at_the_cut), Some("a".repeat(198)));
+}
+
+#[test]
+fn reads_the_port_and_position_of_an_accept() {
+    let cases = [
+        ("file.ext 5000 100", Some((5000, 100))),
+        ("a made up file.mkv 5000 100", Some((5000, 100))),
+        ("\"a \"made up\" file.mkv\" 5000 100", Some((5000, 100))),
+        ("file.ext 5000 5000000000", Some((5000, 5_000_000_000))),
+        // Passive.
+        ("file.ext 0 100 7", None),
+        ("file.ext 0 5000 100", None),
+        ("\"file.ext\" 5000 100 7", None),
+        ("file.ext 5000", None),
+        ("5000 100", None),
+        ("file.ext 65536 100", None),
+        ("file.ext 5000 -1", None),
+        ("file.ext port 100", None),
+        ("", None),
+    ];
+    for (fields, expected) in cases {
+        let text = format!("\u{1}DCC ACCEPT {fields}\u{1}");
+        assert_eq!(parse_accept(&text), expected, "{fields}");
+    }
+    assert_eq!(parse_accept("\u{1}dcc accept f 5000 1"), Some((5000, 1)));
+    assert_eq!(parse_accept("DCC ACCEPT f 5000 1"), None);
+    assert_eq!(parse_accept("\u{1}DCC SEND f 5000 1\u{1}"), None);
 }

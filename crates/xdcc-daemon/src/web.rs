@@ -511,6 +511,7 @@ fn refused(error: &RequestError) -> Response<Content> {
         E::Queued(text) => (StatusCode::BAD_GATEWAY, "bot_queued", Some(text)),
         E::Refused(text) => (StatusCode::BAD_GATEWAY, "bot_refused", Some(text)),
         E::Silent(text) => (StatusCode::GATEWAY_TIMEOUT, "bot_silent", text.as_ref()),
+        E::NotResumed(text) => (StatusCode::BAD_GATEWAY, "not_resumed", text.as_ref()),
         E::Offer(OfferError::Address) => (StatusCode::BAD_GATEWAY, "address_refused", None),
         E::Offer(_) => (StatusCode::BAD_GATEWAY, "offer_refused", None),
     };

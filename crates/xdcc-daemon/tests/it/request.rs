@@ -25,6 +25,8 @@ const REMOVE: &str = "PRIVMSG PackBot :XDCC REMOVE 12";
 const CANCEL: &str = "PRIVMSG PackBot :XDCC CANCEL";
 
 type Asked = JoinHandle<Result<(Offer, Request), RequestError>>;
+/// Owns the request, so that aborting it drops both.
+type Resumed = JoinHandle<(Result<(), RequestError>, Request)>;
 
 struct Daemon {
     server: FakeServer<DuplexStream>,
@@ -621,4 +623,290 @@ async fn redacts_a_secret_a_bot_repeats() {
 
     let expected = "denied, not <redacted> nor <redacted>".to_owned();
     assert_eq!(error(asked).await, RequestError::Refused(expected));
+}
+
+const RESUME: &str = "PRIVMSG PackBot :\u{1}DCC RESUME file.ext 5000 100\u{1}";
+
+fn accept(fields: &str) -> String {
+    format!("\u{1}DCC ACCEPT {fields}\u{1}")
+}
+
+impl Daemon {
+    /// A request `PackBot` answered with an offer.
+    async fn offered(&mut self) -> (Offer, Request) {
+        let asked = self.asked().await;
+        self.offer("PackBot", 1000).await;
+        offered(asked).await
+    }
+
+    fn resume(&self, (offer, request): (Offer, Request), position: u64) -> Resumed {
+        let requester = self.connections.requester.clone();
+        tokio::spawn(async move {
+            let resumed = requester.resume(&request, &offer, position).await;
+            (resumed, request)
+        })
+    }
+
+    /// Resumes at 100 and waits until `RESUME` is sent.
+    async fn resuming(&mut self) -> Resumed {
+        let offered = self.offered().await;
+        // So that the pace does not delay a withdrawal.
+        pass(&mut self.server, 10).await;
+        let resumed = self.resume(offered, 100);
+        self.server.expect(RESUME).await;
+        resumed
+    }
+
+    async fn accepts(&mut self, bot: &str, fields: &str) {
+        say(&mut self.server, bot, "finder", &accept(fields)).await;
+    }
+
+    /// The bot stays reserved for 30 seconds.
+    async fn reserved(&mut self) {
+        pass(&mut self.server, 29).await;
+        let busy = self.ask("PackBot");
+        assert_eq!(error(busy).await, RequestError::BotBusy);
+        pass(&mut self.server, 1).await;
+        self.asked().await;
+    }
+}
+
+async fn result(resumed: Resumed) -> Result<(), RequestError> {
+    resumed.await.unwrap().0
+}
+
+#[tokio::test(start_paused = true)]
+async fn resumes_once_the_bot_accepts_whatever_the_name() {
+    let cases = [
+        ("file.ext", 100),
+        ("\"a made up file.mkv\"", 100),
+        ("another name.mkv", 5 << 30),
+    ];
+    for (case, (name, position)) in cases.into_iter().enumerate() {
+        let mut daemon = joined(&format!("resume-accepted-{case}")).await;
+        let offered = daemon.offered().await;
+        let resumed = daemon.resume(offered, position);
+        let line = format!("PRIVMSG PackBot :\u{1}DCC RESUME file.ext 5000 {position}\u{1}");
+        daemon.server.expect(&line).await;
+
+        daemon
+            .accepts("PackBot", &format!("{name} 5000 {position}"))
+            .await;
+
+        let (resumed, request) = resumed.await.unwrap();
+        assert_eq!(resumed, Ok(()));
+        // Offered again: busy, and told when given up before the transfer.
+        let busy = daemon.ask("PackBot");
+        assert_eq!(error(busy).await, RequestError::BotBusy);
+        drop(request);
+        daemon.withdrawn().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn never_sends_the_offered_name_back() {
+    let mut daemon = joined("resume-hostile").await;
+    let asked = daemon.asked().await;
+    let text = "\u{1}DCC SEND \"x 1 1\u{1} QUIT #one\" 203.0.114.10 5000 1000\u{1}";
+    say(&mut daemon.server, "PackBot", "finder", text).await;
+    let resumed = daemon.resume(offered(asked).await, 100);
+
+    daemon.server.expect(RESUME).await;
+    daemon.accepts("PackBot", "file.ext 5000 100").await;
+
+    assert_eq!(result(resumed).await, Ok(()));
+    daemon.withdrawn().await;
+    sync(&mut daemon.server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn paces_resume_ahead_of_withdrawals_and_ignores_an_early_accept() {
+    let mut daemon = joined("resume-paced").await;
+    let offered = daemon.offered().await;
+    let mut others = Vec::new();
+    for bot in ["a", "b"] {
+        others.push(daemon.ask(bot));
+        let line = format!("PRIVMSG {bot} :XDCC SEND #12");
+        daemon.server.expect(&line).await;
+    }
+    cancel(others.remove(0)).await;
+    daemon.accepts("PackBot", "file.ext 5000 100").await;
+    sync(&mut daemon.server).await;
+    let since = Instant::now();
+    let resumed = daemon.resume(offered, 100);
+    yield_now().await;
+    // Not sent yet, so this agrees to nothing.
+    daemon.accepts("PackBot", "file.ext 5000 100").await;
+    sync(&mut daemon.server).await;
+
+    daemon.server.expect(RESUME).await;
+
+    assert_eq!(since.elapsed(), Duration::from_secs(2));
+    daemon.server.expect("PRIVMSG a :XDCC REMOVE 12").await;
+    daemon.server.expect("PRIVMSG a :XDCC CANCEL").await;
+    assert!(!resumed.is_finished());
+    daemon.accepts("PackBot", "file.ext 5000 100").await;
+    assert_eq!(result(resumed).await, Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ignores_an_accept_that_is_not_the_one_it_waits_for() {
+    let mut daemon = joined("resume-ignored").await;
+    let resumed = daemon.resuming().await;
+    let text = accept("file.ext 5000 100");
+
+    daemon.accepts("OtherBot", "file.ext 5000 100").await;
+    daemon.accepts("PackBot", "file.ext 5001 100").await;
+    daemon.accepts("PackBot", "file.ext 5001 999").await;
+    daemon.accepts("PackBot", "file.ext 0 5000 100").await;
+    daemon.says("PackBot", &text).await;
+    say(&mut daemon.server, "PackBot", "#one", &text).await;
+    daemon
+        .server
+        .send(format!(":PackBot PRIVMSG finder :{text}"))
+        .await;
+    sync(&mut daemon.server).await;
+    assert!(!resumed.is_finished());
+
+    daemon.accepts("PackBot", "file.ext 5000 100").await;
+    assert_eq!(result(resumed).await, Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_at_once_on_another_position() {
+    let mut daemon = joined("resume-position").await;
+    let resumed = daemon.resuming().await;
+    let since = Instant::now();
+
+    daemon.accepts("PackBot", "file.ext 5000 99").await;
+
+    let (resumed, request) = resumed.await.unwrap();
+    assert_eq!(resumed, Err(RequestError::NotResumed(None)));
+    assert_eq!(since.elapsed(), Duration::ZERO);
+    daemon.withdrawn().await;
+    // Asking again says nothing to the bot.
+    let offer = Offer::parse(&dcc(1000), false).unwrap().unwrap();
+    let again = daemon.resume((offer, request), 100);
+    assert_eq!(result(again).await, Err(RequestError::NotResumed(None)));
+    daemon.reserved().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_on_a_bot_that_does_not_accept_in_20_seconds() {
+    for (case, said) in [None, Some("hold on")].into_iter().enumerate() {
+        let mut daemon = joined(&format!("resume-silent-{case}")).await;
+        let resumed = daemon.resuming().await;
+        let since = Instant::now();
+        if let Some(said) = said {
+            daemon.says("PackBot", said).await;
+        }
+
+        expect_after(&mut daemon.server, REMOVE, 20).await;
+
+        assert_eq!(since.elapsed(), Duration::from_secs(20));
+        daemon.server.expect(CANCEL).await;
+        let heard = said.map(str::to_owned);
+        assert_eq!(result(resumed).await, Err(RequestError::NotResumed(heard)));
+        daemon.reserved().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn counts_the_20_seconds_while_resume_waits_to_be_sent() {
+    let mut daemon = joined("resume-queued").await;
+    let offered = daemon.offered().await;
+    for bot in ["a", "b"] {
+        let _asked = daemon.ask(bot);
+        let line = format!("PRIVMSG {bot} :XDCC SEND #12");
+        daemon.server.expect(&line).await;
+    }
+    let resumed = daemon.resume(offered, 100);
+    yield_now().await;
+    sync(&mut daemon.server).await;
+
+    tokio::time::advance(Duration::from_secs(20)).await;
+
+    assert_eq!(result(resumed).await, Err(RequestError::NotResumed(None)));
+    // `RESUME` never leaves.
+    daemon.withdrawn().await;
+    sync(&mut daemon.server).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_a_bot_that_is_gone_while_resuming() {
+    let mut daemon = joined("resume-gone").await;
+    let cases = [
+        (
+            ":PackBot!p@host.example QUIT :bye",
+            RequestError::BotOffline,
+        ),
+        (
+            ":irc.example 401 finder packbot :No such nick",
+            RequestError::BotOffline,
+        ),
+        (
+            ":irc.example 404 finder PackBot :Cannot send",
+            RequestError::Refused("Cannot send".to_owned()),
+        ),
+    ];
+
+    for (line, expected) in cases {
+        let resumed = daemon.resuming().await;
+        daemon.server.send(line).await;
+        assert_eq!(result(resumed).await, Err(expected), "{line}");
+        pass(&mut daemon.server, 2).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_network_is_down_while_resuming_and_after() {
+    let mut daemon = joined("resume-down").await;
+    let resumed = daemon.resuming().await;
+
+    drop(daemon.server);
+    let (resumed, request) = resumed.await.unwrap();
+    assert_eq!(resumed, Err(RequestError::NetworkDown));
+
+    let offer = Offer::parse(&dcc(1000), false).unwrap().unwrap();
+    let requester = &daemon.connections.requester;
+    let offline = requester.resume(&request, &offer, 100).await;
+    assert_eq!(offline, Err(RequestError::NetworkDown));
+    drop(request);
+    daemon.server = daemon.connections.accept().await;
+    join(&mut daemon.server).await;
+    // The request was dropped without a transfer.
+    let busy = daemon.ask("PackBot");
+    assert_eq!(error(busy).await, RequestError::BotBusy);
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdraws_a_resume_whose_caller_left() {
+    let mut daemon = joined("resume-dropped").await;
+    let resumed = daemon.resuming().await;
+
+    resumed.abort();
+    assert!(resumed.await.unwrap_err().is_cancelled());
+
+    daemon.withdrawn().await;
+    daemon.accepts("PackBot", "file.ext 5000 100").await;
+    daemon.reserved().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn follows_a_bot_that_changes_its_nickname_while_resuming() {
+    let mut daemon = joined("resume-renamed").await;
+    let resumed = daemon.resuming().await;
+
+    daemon
+        .server
+        .send(":PackBot!p@host.example NICK :PackBot2")
+        .await;
+    daemon.accepts("PackBot", "file.ext 5000 99").await;
+    daemon.accepts("PackBot2", "file.ext 5000 100").await;
+
+    assert_eq!(result(resumed).await, Ok(()));
+    daemon
+        .server
+        .expect("PRIVMSG PackBot2 :XDCC REMOVE 12")
+        .await;
 }

@@ -28,11 +28,7 @@ pub enum OfferError {
 impl Offer {
     /// `None` when the message is not a `DCC SEND`.
     pub fn parse(text: &str, allow_private: bool) -> Option<Result<Self, OfferError>> {
-        let (head, rest) = text.split_at_checked(PREFIX.len())?;
-        if !head.eq_ignore_ascii_case(PREFIX) {
-            return None;
-        }
-        let rest = rest.strip_suffix('\u{1}').unwrap_or(rest);
+        let rest = ctcp(text, PREFIX)?;
         Some(Self::read(rest, allow_private))
     }
 
@@ -64,6 +60,29 @@ impl Offer {
             size,
         })
     }
+}
+
+/// What follows `prefix` in a CTCP message.
+fn ctcp<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = text.split_at_checked(prefix.len())?;
+    let rest = rest.strip_suffix('\u{1}').unwrap_or(rest);
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+/// The port and position of a `DCC ACCEPT`. Bots differ on the file name, so it is ignored.
+pub fn parse_accept(text: &str) -> Option<(u16, u64)> {
+    let rest = ctcp(text, "\u{1}DCC ACCEPT ")?.trim_end();
+    let (port, position) = if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.rsplit_once("\" ")?.1.split_once(' ')?
+    } else {
+        match rest.rsplitn(4, ' ').collect::<Vec<_>>()[..] {
+            // Passive, with a token at the end.
+            [_, _, "0", _] => return None,
+            [position, port, _] | [position, port, _, _] => (port, position),
+            _ => return None,
+        }
+    };
+    Some((port.parse().ok()?, position.parse().ok()?))
 }
 
 /// The name, address, port and size. A passive offer adds a token after them.
