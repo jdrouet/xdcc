@@ -587,3 +587,256 @@ async fn stops_at_once_during_a_download() {
     run.expect("the daemon did not stop").unwrap().unwrap();
     closed(stream).await;
 }
+
+/// `path` with the file a client expects.
+fn expecting(name: &str, size: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("name", name)
+        .append_pair("size", size)
+        .finish();
+    format!("{}&{query}", path("alpha", "PackBot"))
+}
+
+async fn open_ranges(address: SocketAddr, path: &str, ranges: &[&str]) -> TcpStream {
+    let bearer = format!("Bearer {TOKEN}");
+    let mut request = request("GET", path, Some(&bearer));
+    request.truncate(request.len() - 2);
+    for range in ranges {
+        request += &format!("Range: {range}\r\n");
+    }
+    request += "\r\n";
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// The value of `filename*`, decoded.
+fn served_name(head: &str) -> String {
+    let (_, value) = head.split_once("filename*=UTF-8''").expect(head);
+    let value = value.lines().next().unwrap().replace('+', "%2B");
+    let mut pairs = form_urlencoded::parse(value.as_bytes());
+    pairs.next().unwrap().0.into_owned()
+}
+
+impl Daemon {
+    /// Expects `RESUME` and accepts `position`.
+    async fn resumes(&mut self, bot: &FakeBot, position: usize, accepted: usize) {
+        let port = bot.address().port();
+        let line = format!("PRIVMSG PackBot :\u{1}DCC RESUME file.ext {port} {position}\u{1}");
+        self.servers[0].expect(&line).await;
+        let text = format!("\u{1}DCC ACCEPT file.ext {port} {accepted}\u{1}");
+        self.says("PRIVMSG", &text).await;
+    }
+
+    /// The bot is told to forget, was never connected to, and stays reserved.
+    async fn gave_up(&mut self, bot: &FakeBot) {
+        self.withdrawn().await;
+        // The first connection the bot gets is this one.
+        let probe = TcpStream::connect(bot.address()).await.unwrap();
+        let accepted = bot.accept().await;
+        assert_eq!(accepted.peer_addr().unwrap(), probe.local_addr().unwrap());
+        self.later(29).await;
+        let busy = get(self.address, &path("alpha", "PackBot")).await;
+        assert_eq!(busy.status, 409);
+        assert_eq!(busy.body, r#"{"error":"bot_busy"}"#);
+        self.later(1).await;
+    }
+
+    /// Downloads `from..to` of a file of `SIZE` bytes, then cuts unless that is the end.
+    async fn part(&mut self, name: &str, from: usize, to: usize) -> (String, Vec<u8>) {
+        let bot = FakeBot::bind().await;
+        let (path, ranges) = if from == 0 {
+            (path("alpha", "PackBot"), Vec::new())
+        } else {
+            let size = SIZE.to_string();
+            (expecting(name, &size), vec![format!("bytes={from}-")])
+        };
+        let ranges: Vec<_> = ranges.iter().map(String::as_str).collect();
+        let mut client = open_ranges(self.address, &path, &ranges).await;
+        let offer = "\"made up \"quoted\" \u{e9}+%.mkv\"";
+        self.offered(&bot.offer_line_named(offer, SIZE)).await;
+        if from > 0 {
+            self.resumes(&bot, from, from).await;
+        }
+        let mut stream = bot.accept().await;
+        stream.write_all(&file(SIZE)[from..to]).await.unwrap();
+        // Spares the wait for bytes past the end.
+        if to == SIZE {
+            stream.shutdown().await.unwrap();
+        }
+
+        let answer = head(&mut client, &path).await;
+        let mut body = vec![0; to - from];
+        client.read_exact(&mut body).await.unwrap();
+        finish(stream).await;
+        assert!(rest(&mut client).await.is_empty());
+
+        assert!(
+            answer
+                .head
+                .contains(&format!("content-length: {}", SIZE - from))
+        );
+        if from == 0 {
+            assert_eq!(answer.status, 200);
+        } else {
+            assert_eq!(answer.status, 206);
+            let range = format!("content-range: bytes {from}-{}/{SIZE}", SIZE - 1);
+            for header in [
+                range.as_str(),
+                "content-type: application/octet-stream",
+                "content-disposition: attachment; filename=\"made up _quoted_ _+%.mkv\"; \
+                 filename*=UTF-8''made%20up%20_quoted_%20%C3%A9+%25.mkv",
+            ] {
+                assert!(answer.head.contains(header), "{}", answer.head);
+            }
+        }
+        (served_name(&answer.head), body)
+    }
+
+    /// Stops the daemon and waits until it is gone.
+    async fn stopped(self) {
+        self.stop.send(true).unwrap();
+        drop(self.servers);
+        let run = timeout(REAL_LIMIT, self.run).await;
+        run.expect("the daemon did not stop").unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn resumes_a_file_cut_twice_even_after_a_restart() {
+    let (first, second) = (SIZE / 3, SIZE / 3 * 2);
+    let mut daemon = start("resumed", true).await;
+    let (name, mut whole) = daemon.part("", 0, first).await;
+    assert_eq!(name, "made up _quoted_ \u{e9}+%.mkv");
+    daemon.later(20).await;
+    whole.extend(daemon.part(&name, first, second).await.1);
+    daemon.stopped().await;
+
+    let mut daemon = start("resumed-again", true).await;
+    whole.extend(daemon.part(&name, second, SIZE).await.1);
+
+    assert_eq!(whole.len(), SIZE);
+    assert_eq!(sha256(&whole), sha256(&file(SIZE)));
+}
+
+#[tokio::test]
+async fn sends_the_whole_file_for_any_other_range() {
+    const SIZE: usize = 1000;
+    let mut daemon = start("ranges", true).await;
+    let plain = path("alpha", "PackBot");
+    let expected = expecting("made-up.mkv", "1000");
+    let cases: [(&str, &[&str]); 11] = [
+        (&plain, &["bytes=100-"]),
+        (&expected, &[]),
+        (&expected, &["bytes=0-"]),
+        (&expected, &["bytes=-100"]),
+        (&expected, &["bytes=100-200"]),
+        (&expected, &["bytes=100-, 300-"]),
+        (&expected, &["bytes=100-", "bytes=100-"]),
+        (&expected, &["items=100-"]),
+        (&expected, &["bytes=ten-"]),
+        (&expected, &["bytes=+100-"]),
+        (&expected, &["bytes=18446744073709551616-"]),
+    ];
+    for (path, ranges) in cases {
+        let bot = FakeBot::bind().await;
+        let mut client = open_ranges(daemon.address, path, ranges).await;
+        daemon.offered(&bot.offer_line(SIZE)).await;
+        let mut stream = bot.accept().await;
+        stream.write_all(&file(SIZE)).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let answer = head(&mut client, path).await;
+
+        assert_eq!(answer.status, 200, "{ranges:?}");
+        assert!(!answer.head.contains("content-range"), "{}", answer.head);
+        assert_eq!(rest(&mut client).await, file(SIZE), "{ranges:?}");
+        closed(stream).await;
+        daemon.later(20).await;
+    }
+}
+
+#[tokio::test]
+async fn refuses_a_bad_resumption_without_asking_the_bot() {
+    let mut daemon = start("bad-range", true).await;
+    let base = path("alpha", "PackBot");
+    let invalid = (400, r#"{"error":"invalid_pack"}"#);
+    let refused = |path: String, range: &'static str| {
+        let address = daemon.address;
+        async move {
+            let mut client = open_ranges(address, &path, &[range]).await;
+            let mut answer = head(&mut client, &path).await;
+            answer.body = String::from_utf8(rest(&mut client).await).unwrap();
+            answer
+        }
+    };
+    for query in [
+        "name=f",
+        "size=5",
+        "name=&size=5",
+        "name=f&size=",
+        "name=f&size=0",
+        "name=f&size=five",
+        "name=f&size=%2B5",
+        "name=f&size=18446744073709551616",
+    ] {
+        let found = refused(format!("{base}&{query}"), "bytes=1-").await;
+        assert_eq!((found.status, found.body.as_str()), invalid, "{query}");
+    }
+    let found = refused(expecting("f", "5"), "bytes=6-").await;
+    assert_eq!((found.status, found.body.as_str()), invalid);
+
+    let found = refused(expecting("f", "5"), "bytes=5-").await;
+    assert_eq!(found.status, 416);
+    assert_eq!(found.body, r#"{"error":"invalid_range"}"#);
+    assert!(
+        found.head.contains("content-range: bytes */5\r\n"),
+        "{}",
+        found.head
+    );
+
+    let anonymous = request("GET", &expecting("f", "5"), None);
+    let anonymous = anonymous.replacen("\r\n\r\n", "\r\nRange: bytes=5-\r\n\r\n", 1);
+    let found = send(daemon.address, anonymous.as_bytes()).await;
+    assert!(found.starts_with("HTTP/1.1 401 "), "{found}");
+    daemon.sync().await;
+}
+
+#[tokio::test]
+async fn refuses_another_file_before_resuming_or_connecting() {
+    let mut daemon = start("other-file", true).await;
+    for (name, size, ranges) in [
+        ("other.mkv", "1000", &["bytes=100-"][..]),
+        ("made-up.mkv", "1001", &["bytes=100-"][..]),
+        ("made-up.mkv", "999", &[][..]),
+    ] {
+        let bot = FakeBot::bind().await;
+        let path = expecting(name, size);
+        let mut client = open_ranges(daemon.address, &path, ranges).await;
+        daemon.offered(&bot.offer_line(1000)).await;
+
+        let answer = head(&mut client, &path).await;
+
+        assert_eq!(answer.status, 409);
+        assert_eq!(rest(&mut client).await, br#"{"error":"other_file"}"#);
+        daemon.gave_up(&bot).await;
+    }
+}
+
+#[tokio::test]
+async fn sends_no_byte_when_the_bot_does_not_resume() {
+    let mut daemon = start("not-resumed", true).await;
+    // So that the pace does not delay the withdrawal.
+    daemon.later(20).await;
+    let bot = FakeBot::bind().await;
+    let path = expecting("made-up.mkv", "1000");
+    let mut client = open_ranges(daemon.address, &path, &["bytes=100-"]).await;
+    daemon.offered(&bot.offer_line(1000)).await;
+    daemon.resumes(&bot, 100, 0).await;
+
+    let answer = head(&mut client, &path).await;
+
+    assert_eq!(answer.status, 502);
+    assert_eq!(rest(&mut client).await, br#"{"error":"not_resumed"}"#);
+    daemon.gave_up(&bot).await;
+}

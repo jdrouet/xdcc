@@ -14,7 +14,7 @@ use std::time::Duration;
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::digest::{Digest, SHA256, digest};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
-use hyper::header::{self, HeaderValue};
+use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -39,7 +39,7 @@ const MAX_CONNECTIONS: usize = 64 + MAX_DOWNLOADS;
 // Above the cursor of the longest file name.
 const MAX_HEAD: usize = 64 * 1024;
 const CONNECTION_LIMIT: Duration = Duration::from_secs(15);
-// Above the time limits of the request and of the connection to the bot.
+// Above the time limits of the request, the resume and the connection to the bot.
 const PREPARE_LIMIT: Duration = Duration::from_secs(150);
 /// A silent bot or a stalled reader. Below the 180 s bots usually wait.
 const IDLE_LIMIT: Duration = Duration::from_secs(120);
@@ -311,7 +311,7 @@ impl Api {
             if path == "/api/packs" {
                 self.packs(query).await
             } else {
-                self.download(query, deadline).await
+                self.download(query, request.headers(), deadline).await
             }
         };
         let headers = response.headers_mut();
@@ -419,6 +419,7 @@ impl Api {
     async fn download(
         &self,
         parameters: &str,
+        headers: &HeaderMap,
         deadline: &watch::Sender<Instant>,
     ) -> Response<Content> {
         let text = |name| parameter(parameters, name).filter(|value| !value.is_empty());
@@ -430,6 +431,10 @@ impl Api {
             return failure(StatusCode::BAD_REQUEST, "invalid_pack", None);
         };
         let (network, bot) = (network.into_owned(), bot.into_owned());
+        let (expected, position) = match resumption(parameters, headers) {
+            Ok(resumption) => resumption,
+            Err(response) => return response,
+        };
         let Ok(permit) = self.downloads.clone().try_acquire_owned() else {
             let status = StatusCode::SERVICE_UNAVAILABLE;
             return failure(status, "too_many_downloads", Some(MAX_DOWNLOADS));
@@ -447,8 +452,8 @@ impl Api {
             return refused(&RequestError::NetworkDown);
         };
         deadline.send_replace(Instant::now() + PREPARE_LIMIT);
-        let fetched = fetch(requester, &bot, number).await;
-        let (file_name, transfer, request) = match fetched {
+        let fetched = fetch(requester, &bot, number, expected.as_ref(), position).await;
+        let (name, transfer, request) = match fetched {
             Ok(fetched) => fetched,
             Err(response) => {
                 // An error gets no more time than any other answer.
@@ -457,7 +462,7 @@ impl Api {
             }
         };
         deadline.send_replace(Instant::now() + IDLE_LIMIT);
-        let name = safe_name(&file_name).unwrap_or_else(|| format!("pack-{}", number.get()));
+        let size = transfer.size();
         let download = Download {
             transfer,
             _request: request,
@@ -472,26 +477,97 @@ impl Api {
         let kind = HeaderValue::from_static("application/octet-stream");
         headers.insert(header::CONTENT_TYPE, kind);
         headers.insert(header::CONTENT_DISPOSITION, attachment(&name));
+        if position > 0 {
+            let range = format!("bytes {position}-{}/{size}", size - 1);
+            content_range(&mut response, &range);
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        }
         response
     }
 }
 
-/// Asks the bot for the pack and connects to it.
+/// The name and size of a file, as the first answer for it gave them.
+type Expected = (String, u64);
+
+/// The file a client expects, and where it wants it from.
+fn resumption(
+    parameters: &str,
+    headers: &HeaderMap,
+) -> Result<(Option<Expected>, u64), Response<Content>> {
+    let invalid = || failure(StatusCode::BAD_REQUEST, "invalid_pack", None);
+    let (name, size) = match (parameter(parameters, "name"), parameter(parameters, "size")) {
+        (None, None) => return Ok((None, 0)),
+        (Some(name), Some(size)) if !name.is_empty() => (name, size),
+        _ => return Err(invalid()),
+    };
+    let size = digits(&size).filter(|&size| size > 0).ok_or_else(invalid)?;
+    let position = range_start(headers).unwrap_or(0);
+    if position > size {
+        return Err(invalid());
+    }
+    if position == size {
+        let status = StatusCode::RANGE_NOT_SATISFIABLE;
+        let mut response = failure(status, "invalid_range", None);
+        content_range(&mut response, &format!("bytes */{size}"));
+        return Err(response);
+    }
+    Ok((Some((name.into_owned(), size)), position))
+}
+
+/// The `N` of a lone `bytes=N-`. HTTP allows ignoring any other range.
+fn range_start(headers: &HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all(header::RANGE).iter();
+    let (value, None) = (values.next()?, values.next()) else {
+        return None;
+    };
+    digits(
+        value
+            .to_str()
+            .ok()?
+            .strip_prefix("bytes=")?
+            .strip_suffix('-')?,
+    )
+}
+
+// `parse` alone accepts a sign.
+fn digits(text: &str) -> Option<u64> {
+    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
+
+fn content_range(response: &mut Response<Content>, range: &str) {
+    // Made of digits: it is always a valid value.
+    if let Ok(range) = HeaderValue::from_str(range) {
+        response.headers_mut().insert(header::CONTENT_RANGE, range);
+    }
+}
+
+/// Asks the bot for the pack and connects to it. Returns the name to serve it under.
 async fn fetch(
     requester: &Requester,
     bot: &str,
     number: PackNumber,
+    expected: Option<&Expected>,
+    position: u64,
 ) -> Result<(String, Transfer, request::Request), Response<Content>> {
     let (offer, mut request) = requester
         .ask(bot, number)
         .await
         .map_err(|error| refused(&error))?;
-    let transfer = Transfer::connect(&offer, 0).await.map_err(|error| {
+    let name = safe_name(&offer.file_name).unwrap_or_else(|| format!("pack-{}", number.get()));
+    if expected.is_some_and(|(expected, size)| *expected != name || *size != offer.size) {
+        return Err(failure(StatusCode::CONFLICT, "other_file", None));
+    }
+    if position > 0 {
+        let resumed = requester.resume(&request, &offer, position).await;
+        resumed.map_err(|error| refused(&error))?;
+    }
+    let transfer = Transfer::connect(&offer, position).await.map_err(|error| {
         tracing::warn!(?bot, number = number.get(), %error, "cannot connect to the bot");
         failure(StatusCode::BAD_GATEWAY, "transfer_failed", None)
     })?;
     request.connected();
-    Ok((offer.file_name, transfer, request))
+    Ok((name, transfer, request))
 }
 
 fn parameter<'a>(parameters: &'a str, wanted: &str) -> Option<Cow<'a, str>> {
