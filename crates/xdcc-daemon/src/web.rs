@@ -486,7 +486,7 @@ async fn fetch(
         .ask(bot, number)
         .await
         .map_err(|error| refused(&error))?;
-    let transfer = Transfer::connect(&offer).await.map_err(|error| {
+    let transfer = Transfer::connect(&offer, 0).await.map_err(|error| {
         tracing::warn!(?bot, number = number.get(), %error, "cannot connect to the bot");
         failure(StatusCode::BAD_GATEWAY, "transfer_failed", None)
     })?;

@@ -22,7 +22,7 @@ where
     let bot = FakeBot::bind().await;
     let offer = bot.offer(size);
     let bot = tokio::spawn(async move { send(bot.accept().await).await });
-    (Transfer::connect(&offer).await.unwrap(), bot)
+    (Transfer::connect(&offer, 0).await.unwrap(), bot)
 }
 
 async fn next(transfer: &mut Transfer) -> Option<io::Result<Bytes>> {
@@ -206,13 +206,13 @@ async fn does_not_connect_to_a_bot_that_sends_nothing() {
     let bot = FakeBot::bind().await;
     let offer = bot.offer(1);
     drop(bot);
-    let refused = Transfer::connect(&offer).await.err().unwrap();
+    let refused = Transfer::connect(&offer, 0).await.err().unwrap();
     assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
 
     // Closes at once.
     let bot = FakeBot::bind().await;
     let offer = bot.offer(1);
-    let (connected, ()) = tokio::join!(Transfer::connect(&offer), async {
+    let (connected, ()) = tokio::join!(Transfer::connect(&offer, 0), async {
         drop(bot.accept().await);
     });
     assert_eq!(connected.err().unwrap().kind(), ErrorKind::UnexpectedEof);
@@ -222,7 +222,7 @@ async fn does_not_connect_to_a_bot_that_sends_nothing() {
     let offer = bot.offer(1);
     let since = Instant::now();
     let connected = tokio::select! {
-        connected = Transfer::connect(&offer) => connected,
+        connected = Transfer::connect(&offer, 0) => connected,
         () = async {
             let _stream = bot.accept().await;
             tokio::time::pause();
@@ -231,4 +231,109 @@ async fn does_not_connect_to_a_bot_that_sends_nothing() {
     };
     assert_eq!(connected.err().unwrap().kind(), ErrorKind::TimedOut);
     assert!(since.elapsed() >= Duration::from_secs(30));
+}
+
+/// A transfer resumed at `position`, and the bot running `send` on its end.
+async fn resumed<F, Fut>(size: usize, position: usize, send: F) -> (Transfer, JoinHandle<()>)
+where
+    F: FnOnce(TcpStream) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let bot = FakeBot::bind().await;
+    let offer = bot.offer(size);
+    let bot = tokio::spawn(async move { send(bot.accept().await).await });
+    let transfer = Transfer::connect(&offer, position as u64).await;
+    (transfer.unwrap(), bot)
+}
+
+#[tokio::test]
+async fn relays_the_tail_from_a_position() {
+    const SIZE: usize = 100_000;
+    const FROM: usize = 40_001;
+    let (mut transfer, bot) = resumed(SIZE, FROM, |mut stream| async move {
+        stream.write_all(&file(SIZE)[FROM..]).await.unwrap();
+        acked(&mut stream, SIZE).await;
+    })
+    .await;
+    assert_eq!(transfer.size_hint().exact(), Some((SIZE - FROM) as u64));
+
+    let (bytes, error) = read(&mut transfer).await;
+
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(bytes, file(SIZE)[FROM..]);
+    assert!(transfer.is_complete());
+    assert_eq!(transfer.received(), SIZE as u64);
+    assert_eq!(transfer.size(), SIZE as u64);
+    bot.await.unwrap();
+}
+
+#[tokio::test]
+async fn fails_on_one_byte_too_many_after_a_position() {
+    let (mut transfer, bot) = resumed(1000, 400, |mut stream| async move {
+        stream.write_all(&file(601)).await.unwrap();
+        finish(stream).await;
+    })
+    .await;
+
+    let (bytes, error) = read(&mut transfer).await;
+
+    assert_eq!(error.unwrap().kind(), ErrorKind::InvalidData);
+    assert!(bytes.len() < 600);
+    assert!(!transfer.is_complete());
+    drop(transfer);
+    bot.await.unwrap();
+}
+
+#[tokio::test]
+async fn fails_when_the_bot_stops_early_after_a_position() {
+    let (mut transfer, bot) = resumed(1000, 400, |mut stream| async move {
+        stream.write_all(&file(599)).await.unwrap();
+        finish(stream).await;
+    })
+    .await;
+
+    let (bytes, error) = read(&mut transfer).await;
+
+    assert_eq!(error.unwrap().kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(bytes, file(599));
+    assert_eq!(transfer.received(), 999);
+    assert!(!transfer.is_complete());
+    drop(transfer);
+    bot.await.unwrap();
+}
+
+#[tokio::test]
+async fn refuses_a_position_outside_the_file_without_connecting() {
+    let bot = FakeBot::bind().await;
+    let offer = bot.offer(1000);
+    // Connecting would now be refused.
+    drop(bot);
+    for position in [1000, 1001] {
+        let refused = Transfer::connect(&offer, position).await.err().unwrap();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+    }
+}
+
+#[tokio::test]
+async fn does_not_start_with_an_ack_that_reads_as_64_bit() {
+    const FOUR_GIB: u64 = 1 << 32;
+    let bot = FakeBot::bind().await;
+    let offer = bot.offer(5 << 30);
+    let (transfer, mut stream) = tokio::join!(Transfer::connect(&offer, FOUR_GIB - 3), async {
+        let mut stream = bot.accept().await;
+        stream.write_all(&file(3)).await.unwrap();
+        stream
+    });
+    let mut transfer = transfer.unwrap();
+
+    // Wraps to 0.
+    assert_eq!(next(&mut transfer).await.unwrap().unwrap().len(), 3);
+    assert_eq!(transfer.received(), FOUR_GIB);
+    stream.write_all(&file(10)).await.unwrap();
+    assert_eq!(next(&mut transfer).await.unwrap().unwrap().len(), 10);
+    drop(transfer);
+
+    let mut acks = Vec::new();
+    stream.read_to_end(&mut acks).await.unwrap();
+    assert_eq!(acks, 10_u32.to_be_bytes());
 }

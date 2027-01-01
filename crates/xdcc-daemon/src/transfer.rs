@@ -34,8 +34,14 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    /// Connects to the bot and waits for the first byte.
-    pub async fn connect(offer: &Offer) -> io::Result<Self> {
+    /// Connects to the bot and waits for the first byte. The bot sends from `position`.
+    pub async fn connect(offer: &Offer, position: u64) -> io::Result<Self> {
+        if position >= offer.size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the position is not inside the file",
+            ));
+        }
         let address = SocketAddr::new(offer.address, offer.port);
         let stream = limited(TcpStream::connect(address)).await?;
         if limited(stream.peek(&mut [0])).await? == 0 {
@@ -44,10 +50,10 @@ impl Transfer {
         Ok(Self {
             stream: Some(stream),
             size: offer.size,
-            received: 0,
-            remaining: offer.size,
+            received: position,
+            remaining: offer.size - position,
             buffer: vec![0; BUFFER].into_boxed_slice(),
-            ack: Ack::default(),
+            ack: Ack::new(position, offer.size),
             last: None,
         })
     }
@@ -150,16 +156,30 @@ struct Ack {
     /// The count `line` holds.
     count: u64,
     broken: bool,
+    /// Until one is sent: iroffer takes a first ACK up to this as the start of 64-bit ones.
+    unsafe_first: Option<u32>,
 }
 
 impl Ack {
+    fn new(position: u64, size: u64) -> Self {
+        Self {
+            count: position,
+            unsafe_first: Some(position.min(size >> 32) as u32),
+            ..Self::default()
+        }
+    }
+
     fn poll(&mut self, stream: &mut TcpStream, received: u64, cx: &mut Context<'_>) {
         while !self.broken {
             if self.left == 0 {
                 // Nothing before the first byte: a bot can read 0 as 64-bit ACKs.
-                if self.count == received {
+                let unsafe_first = self.unsafe_first.map(u64::from);
+                if self.count == received
+                    || unsafe_first.is_some_and(|max| u64::from(received as u32) <= max)
+                {
                     return;
                 }
+                self.unsafe_first = None;
                 self.line = ack(received);
                 self.left = self.line.len();
                 self.count = received;
