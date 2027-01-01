@@ -590,3 +590,35 @@ async fn a_queued_withdrawal_follows_a_bot_that_changes_its_nickname() {
     daemon.server.expect("PRIVMSG a2 :XDCC REMOVE 12").await;
     daemon.server.expect("PRIVMSG a2 :XDCC CANCEL").await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn redacts_a_secret_a_bot_repeats() {
+    let dir = temp_dir("request", "redacted");
+    let key = dir.join("key");
+    fs::write(&key, "made-up-sesame").unwrap();
+    let path = dir.join("xdcc.toml");
+    let config = format!(
+        "[networks.alpha]\nhost = \"irc.example\"\nnickname = \"finder\"\n\
+         [[networks.alpha.channels]]\nname = \"#one\"\nkey_file = {key:?}\n"
+    );
+    fs::write(&path, config).unwrap();
+    let network = Config::load(&path).unwrap().networks.remove(0);
+    let (mut connections, _stop, _task) = listen(network, 64 * 1024);
+    let mut server = connections.accept().await;
+    register(&mut server).await;
+    server.welcome("finder").await;
+    server.expect("JOIN #one made-up-sesame").await;
+    let asked = spawn_ask(&connections.requester, "PackBot");
+    server.expect(SEND).await;
+
+    // Codes inside the key are stripped before it is looked for.
+    server
+        .send(
+            ":PackBot!p@host.example NOTICE finder :denied, not \u{3}04made-up-sesame\u{f} \
+             nor made-up-\u{2}ses\u{3}4ame",
+        )
+        .await;
+
+    let expected = "denied, not <redacted> nor <redacted>".to_owned();
+    assert_eq!(error(asked).await, RequestError::Refused(expected));
+}
