@@ -14,6 +14,7 @@ use crate::index::Pack;
 use crate::irc::{CaseMapping, Line, LineReader, Message, same_name};
 use crate::login::{self, Login, LoginRefused};
 use crate::not_stored;
+use crate::request::{Inbox, Requests};
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 const REGISTRATION_LIMIT: Duration = Duration::from_secs(60);
@@ -34,10 +35,12 @@ const REJOIN_MAX: Duration = Duration::from_secs(60 * 60);
 const NICKNAME_FALLBACKS: u8 = 9;
 
 /// Connects, registers and joins the channels, and does it again whenever the connection
-/// ends, until `stop` becomes true or loses its sender. Announced packs go to `packs`.
+/// ends, until `stop` becomes true or loses its sender. Announced packs go to `packs`, and
+/// packs are asked for through `requests`.
 pub async fn stay_connected<S, F, Fut>(
     network: Network,
     packs: mpsc::Sender<Pack>,
+    mut requests: Inbox,
     connect: F,
     mut stop: watch::Receiver<bool>,
 ) where
@@ -50,7 +53,15 @@ pub async fn stay_connected<S, F, Fut>(
         let mut registered = None;
         // `connect` is called here: borrowing it across the session would require `Sync`.
         let connecting = connect();
-        let ended = session(&network, &packs, connecting, &mut stop, &mut registered).await;
+        let ended = session(
+            &network,
+            &packs,
+            &mut requests,
+            connecting,
+            &mut stop,
+            &mut registered,
+        )
+        .await;
         let Err(error) = ended else { return };
         if registered.is_some_and(|since: Instant| since.elapsed() >= STABLE_AFTER) {
             backoff.reset();
@@ -66,6 +77,7 @@ pub async fn stay_connected<S, F, Fut>(
         tokio::select! {
             () = stopped(&mut stop) => return,
             () = sleep(delay) => {}
+            never = requests.refuse() => match never {},
         }
     }
 }
@@ -101,6 +113,7 @@ impl Backoff {
 async fn session<S>(
     network: &Network,
     packs: &mpsc::Sender<Pack>,
+    requests: &mut Inbox,
     connecting: impl Future<Output = io::Result<S>>,
     stop: &mut watch::Receiver<bool>,
     registered: &mut Option<Instant>,
@@ -114,6 +127,7 @@ where
         stream = timeout(CONNECT_LIMIT, connecting) => {
             stream.map_err(|_| timed_out("connection timed out"))??
         }
+        never = requests.refuse() => match never {},
     };
     let (reader, writer) = tokio::io::split(stream);
     let mut session = Session {
@@ -124,7 +138,7 @@ where
         writer,
         nickname: network.nickname.clone(),
     };
-    session.run(stop, registered).await
+    session.run(stop, registered, requests).await
 }
 
 // Not inlined: the guard `wait_for` returns would make the session future not `Send`.
@@ -149,6 +163,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         &mut self,
         stop: &mut watch::Receiver<bool>,
         registered: &mut Option<Instant>,
+        inbox: &mut Inbox,
     ) -> io::Result<()> {
         self.register().await?;
         // For the welcome at first, then for the next line of the server.
@@ -161,8 +176,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         let mut pace = Pace {
             until: Instant::now(),
         };
+        let mut requests = Requests::new(self.network);
         loop {
-            let wake = channels.wake(pace.allowed());
+            let allowed = pace.allowed();
+            let wake = channels
+                .wake(allowed)
+                .into_iter()
+                .chain(requests.wake(allowed));
+            let wake = wake.min();
             let confirm_by = login.as_ref().and_then(Login::deadline);
             // Reading comes last, so that a flooding server cannot starve the rest.
             tokio::select! {
@@ -195,7 +216,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                     deadline = Instant::now() + PING_LIMIT;
                 }
                 () = sleep_until(wake.unwrap_or(deadline)), if registered.is_some() && login.is_none() && wake.is_some() => {
+                    requests.expire(Instant::now());
+                    self.ask_due(&mut requests, &mut pace).await?;
                     self.join_due(&mut channels, &mut pace).await?;
+                }
+                command = inbox.next() => {
+                    let ready = registered.is_some() && login.is_none();
+                    requests.command(command, ready, self.casemapping);
+                    if ready {
+                        self.ask_due(&mut requests, &mut pace).await?;
+                    }
                 }
                 line = self.lines.next() => {
                     let line = line?.ok_or_else(|| {
@@ -247,7 +277,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
                                 message.command
                             )));
                         }
-                        _ => self.follow(&message, &mut channels),
+                        _ => {
+                            self.follow(&message, &mut channels);
+                            requests.handle(&message, &self.nickname, self.casemapping);
+                            if registered.is_some() && login.is_none() {
+                                self.ask_due(&mut requests, &mut pace).await?;
+                            }
+                        }
                     }
                 }
             }
@@ -257,6 +293,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
     fn uses_sasl(&self) -> bool {
         let account = self.network.account.as_ref();
         account.is_some_and(|account| account.nickserv.is_none())
+    }
+
+    /// Sends what the requests have to say, as far as the pace allows.
+    async fn ask_due(&mut self, requests: &mut Requests<'_>, pace: &mut Pace) -> io::Result<()> {
+        let now = Instant::now();
+        while pace.allowed() <= now {
+            let Some(line) = requests.next_line() else {
+                break;
+            };
+            self.write(&line).await?;
+            pace.spend(now);
+        }
+        Ok(())
     }
 
     async fn join_due(&mut self, channels: &mut Channels<'_>, pace: &mut Pace) -> io::Result<()> {
@@ -521,7 +570,7 @@ impl<'a> Channels<'a> {
 }
 
 /// The nickname of a full `nick!user@host` prefix.
-fn nickname(prefix: &str) -> Option<&str> {
+pub(crate) fn nickname(prefix: &str) -> Option<&str> {
     let (nick, rest) = prefix.split_once('!')?;
     let (user, host) = rest.split_once('@')?;
     let empty = nick.is_empty() || user.is_empty() || host.is_empty();
@@ -534,7 +583,7 @@ fn timed_out(what: &str) -> io::Error {
 }
 
 // A server may echo a secret back.
-fn redact(network: &Network, text: &str) -> String {
+pub(crate) fn redact(network: &Network, text: &str) -> String {
     let keys = network.channels.iter().filter_map(|c| c.key.as_ref());
     let account = network.account.as_ref();
     let payload = account.map(Account::sasl_plain);

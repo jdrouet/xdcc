@@ -14,6 +14,7 @@ use tracing::span;
 use xdcc_daemon::config::{Config, Network};
 use xdcc_daemon::index::Pack;
 use xdcc_daemon::network::stay_connected;
+use xdcc_daemon::request::{self, Requester};
 
 use crate::fake_server::FakeServer;
 use crate::temp_dir;
@@ -54,6 +55,7 @@ pub(crate) struct Connections {
     streams: mpsc::UnboundedReceiver<DuplexStream>,
     /// What the daemon queued for the index.
     packs: mpsc::Receiver<Pack>,
+    pub(crate) requester: Arc<Requester>,
 }
 
 impl Connections {
@@ -85,8 +87,10 @@ fn listen_with_queue(
         std::future::ready(Ok(client))
     };
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(stay_connected(network, packs, connect, stopped));
+    let (requester, requests) = request::channel();
+    let task = tokio::spawn(stay_connected(network, packs, requests, connect, stopped));
     let connections = Connections {
+        requester: Arc::new(requester),
         streams: accepted,
         packs: queued,
     };
@@ -237,7 +241,8 @@ async fn stops_while_connecting() {
     let connect = std::future::pending::<io::Result<DuplexStream>>;
     let network = network("connecting", None, &[("#one", None)]);
     let (packs, _queued) = mpsc::channel(1);
-    let task = tokio::spawn(stay_connected(network, packs, connect, stopped));
+    let (_, requests) = request::channel();
+    let task = tokio::spawn(stay_connected(network, packs, requests, connect, stopped));
     tokio::task::yield_now().await;
     let dropped = Instant::now();
 
@@ -315,7 +320,7 @@ pub(crate) async fn accept_after(
     server
 }
 
-fn one_channel(test: &str) -> Network {
+pub(crate) fn one_channel(test: &str) -> Network {
     network(test, None, &[("#one", None)])
 }
 
@@ -412,7 +417,8 @@ async fn gives_up_on_a_connection_that_never_answers() {
     let (_stop, stopped) = watch::channel(false);
     let (packs, _queued) = mpsc::channel(1);
     let network = one_channel("pending");
-    let _task = tokio::spawn(stay_connected(network, packs, connect, stopped));
+    let (_, requests) = request::channel();
+    let _task = tokio::spawn(stay_connected(network, packs, requests, connect, stopped));
     let first = attempted.recv().await.unwrap();
     let second = attempted.recv().await.unwrap();
     assert_eq!(second - first, Duration::from_secs(30 + 10));
@@ -644,7 +650,7 @@ pub(crate) async fn pass(server: &mut FakeServer<DuplexStream>, seconds: u64) {
 }
 
 /// Expects a line exactly that long after what was last sent.
-async fn expect_after(server: &mut FakeServer<DuplexStream>, line: &str, seconds: u64) {
+pub(crate) async fn expect_after(server: &mut FakeServer<DuplexStream>, line: &str, seconds: u64) {
     sync(server).await;
     let since = Instant::now();
     pass(server, seconds - 1).await;
@@ -874,7 +880,7 @@ async fn escapes_control_characters_in_logs() {
 }
 
 /// Sends a line from a bot with a full prefix.
-async fn say(server: &mut FakeServer<DuplexStream>, bot: &str, to: &str, text: &str) {
+pub(crate) async fn say(server: &mut FakeServer<DuplexStream>, bot: &str, to: &str, text: &str) {
     server
         .send(format!(":{bot}!p@host.example PRIVMSG {to} :{text}"))
         .await;

@@ -5,6 +5,7 @@ pub mod irc;
 mod login;
 pub mod network;
 pub mod offer;
+pub mod request;
 pub mod search;
 pub mod web;
 
@@ -25,6 +26,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use crate::config::{Config, Network};
 use crate::index::{Index, Pack};
 use crate::network::{stay_connected, stopped};
+use crate::request::Inbox;
 
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 const STORE_LIMIT: Duration = Duration::from_secs(2);
@@ -43,7 +45,9 @@ pub async fn run(
     let mut writer = tokio::task::spawn_blocking(move || store(&index, queue));
     let mut tasks = JoinSet::new();
     for network in config.networks {
-        spawn(&mut tasks, network, packs.clone(), stop.clone());
+        // Nothing asks for packs yet.
+        let (_, requests) = request::channel();
+        spawn(&mut tasks, network, packs.clone(), requests, stop.clone());
     }
     if let Some(web) = web {
         tasks.spawn(web.serve(stop.clone()));
@@ -111,6 +115,7 @@ fn spawn(
     tasks: &mut JoinSet<()>,
     network: Network,
     packs: mpsc::Sender<Pack>,
+    requests: Inbox,
     stop: watch::Receiver<bool>,
 ) {
     let host = network.host.clone();
@@ -118,14 +123,14 @@ fn spawn(
     match network.tls.clone().map(Arc::new) {
         Some(roots) => {
             let connect = move || connect_tls(host.clone(), port, roots.clone());
-            tasks.spawn(stay_connected(network, packs, connect, stop));
+            tasks.spawn(stay_connected(network, packs, requests, connect, stop));
         }
         None => {
             let connect = move || {
                 let host = host.clone();
                 async move { TcpStream::connect((host, port)).await }
             };
-            tasks.spawn(stay_connected(network, packs, connect, stop));
+            tasks.spawn(stay_connected(network, packs, requests, connect, stop));
         }
     }
 }

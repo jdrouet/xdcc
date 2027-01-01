@@ -76,7 +76,7 @@ fn parse_size(text: &str) -> Option<u64> {
 }
 
 /// Removes colour codes with their colours, then every control character.
-fn strip_codes(text: &str) -> String {
+pub(crate) fn strip_codes(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

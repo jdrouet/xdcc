@@ -7,6 +7,7 @@ mod irc;
 mod login;
 mod network;
 mod offer;
+mod request;
 mod search;
 mod tls;
 mod web;
