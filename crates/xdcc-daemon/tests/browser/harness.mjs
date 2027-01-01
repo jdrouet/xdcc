@@ -189,6 +189,11 @@ name = "#made-up"
   });
 }
 
+/** The next dialog of `page`, which the test answers. Any other dialog fails the test. */
+export function expectDialog(page) {
+  return bounded(new Promise((opened) => (page.expected = opened)), "a dialog");
+}
+
 /** A tab of its own, on the token view. A `profile` directory keeps its files on the disk. */
 export async function open({ profile, ...options } = {}) {
   const settings = { viewport: { width: 1280, height: 800 }, ...options };
@@ -207,8 +212,14 @@ export async function open({ profile, ...options } = {}) {
   });
   context.on("weberror", (error) => problems.push(error.error().message));
   context.on("dialog", (dialog) => {
-    problems.push("a dialog opened");
-    dialog.dismiss();
+    const { expected } = dialog.page();
+    if (expected) {
+      dialog.page().expected = null;
+      expected(dialog);
+    } else {
+      problems.push("a dialog opened");
+      dialog.dismiss();
+    }
   });
   const requests = [];
   context.on("request", (request) => {

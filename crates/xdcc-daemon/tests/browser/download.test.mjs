@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { TOKEN, asked, base, bounded, enter, json, offer, open, says, search, signedIn, start } from "./harness.mjs";
+import { TOKEN, asked, base, bounded, enter, expectDialog, json, offer, open, says, search, signedIn, start } from "./harness.mjs";
 
 // A bot gives one file at a time, and stays reserved after a failure: one per download.
 const FILES = {
@@ -25,6 +25,8 @@ const FILES = {
   RoomBot: "made up room.bin",
   ExactBot: "made up exact.bin",
   HoldBot: "made up hold.bin",
+  LeaveBot: "made up leave.bin",
+  StayBot: "made up stay.bin",
 };
 
 start({
@@ -138,6 +140,14 @@ async function found(words, options) {
   await search(page, words);
   await says(page, "#results-title", `1 pack for "${words}"`);
   return page;
+}
+
+/** Reloads, and leaves although the page warns. */
+async function reloadAnyway(page) {
+  const opened = expectDialog(page);
+  const reloaded = page.reload();
+  await (await opened).accept();
+  await reloaded;
 }
 
 /** The names and sizes of the stored files. */
@@ -479,7 +489,7 @@ test("the partial file of a closed page is deleted and said so", async () => {
   (await connected).write(bytes(MIB / 2));
   await hasBytes(page, 1);
 
-  await page.reload();
+  await reloadAnyway(page);
 
   await says(page, "#downloads-note", INCOMPLETE);
   assert.deepEqual(await storedNames(page), []);
@@ -819,4 +829,81 @@ test("an unknown announced size is not refused before asking", async () => {
     ENTRY,
     `Not enough room in the browser. This file has 0 KB, and the browser reports about 0 KB left. The download was stopped. Remove stored files from the browser, or free some space on this disk.`,
   );
+});
+
+const warns = (page) =>
+  page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+
+/** Tries to close the tab, then stays. */
+async function leave(page) {
+  const opened = expectDialog(page);
+  await page.close({ runBeforeUnload: true });
+  const dialog = await opened;
+  assert.equal(dialog.type(), "beforeunload");
+  await dialog.dismiss();
+}
+
+test("leaving is warned about while a download waits and runs, not before or after", async () => {
+  const page = await found("made up leave");
+  assert.equal(await warns(page), false);
+  const connected = offer("LeaveBot", FILES.LeaveBot, MIB);
+  await press(page, "Download");
+  await says(page, ENTRY, WAITING);
+  await leave(page);
+
+  const socket = await connected;
+  socket.write(bytes(MIB / 2));
+  await says(page, ENTRY, RUNNING);
+  await leave(page);
+
+  socket.write(bytes(MIB / 2, MIB / 2));
+  await says(page, ENTRY, COMPLETE);
+  assert.equal(await warns(page), false);
+  // A dialog here would fail the test.
+  const closed = page.waitForEvent("close");
+  await page.close({ runBeforeUnload: true });
+  await closed;
+});
+
+test("leaving is warned about during the room check, not after a failure", async () => {
+  const page = await found("made up file");
+  await inWorker(page, `StorageManager.prototype.estimate = () => new Promise(() => {});`);
+  await press(page, "Download");
+  await says(page, ENTRY, "Checking the room in the browser.");
+  assert.equal(await warns(page), true);
+
+  await reloadAnyway(page);
+  await page.unrouteAll();
+  await page.route("**/api/download*", (route) => json(route, 500, { error: "internal" }));
+  await search(page, "made up file");
+  await says(page, "#results-title", '1 pack for "made up file"');
+  await press(page, "Download");
+  await says(page, ENTRY, UNKNOWN);
+  assert.equal(await warns(page), false);
+});
+
+test("forgetting or losing the token and searching again leave a download running", async () => {
+  const page = await found("made up stay");
+  const connected = offer("StayBot", FILES.StayBot, MIB);
+  await press(page, "Download");
+  const socket = await connected;
+  socket.write(bytes(MIB / 2));
+  await says(page, ENTRY, RUNNING);
+
+  await press(page, "Forget token");
+  await says(
+    page,
+    "#token-status",
+    "Token forgotten in this tab. Running downloads continue, and files stay in this browser until you remove them.",
+  );
+  await enter(page, TOKEN);
+  await search(page, "made up file");
+  await says(page, "#results-title", '1 pack for "made up file"');
+  await page.route("**/api/packs**", (route) => json(route, 401, { error: "invalid_token" }));
+  await search(page, "made up stay");
+  await says(page, "#token-status", "The daemon no longer accepts this token. Enter it again.");
+  await says(page, ENTRY, RUNNING);
+
+  socket.write(bytes(MIB / 2, MIB / 2));
+  await says(page, ENTRY, COMPLETE);
 });

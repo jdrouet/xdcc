@@ -229,9 +229,20 @@ function write(lines, download) {
   lines.said.textContent = download?.message ?? "";
 }
 
+function warnBeforeLeaving(event) {
+  event.preventDefault();
+  // For browsers that ignore the line above.
+  event.returnValue = true;
+}
+
+const isBusy = ({ state }) => state === "checking" || state === "waiting" || state === "running";
+
 // Shows the state in the entry and in the result that started the download.
 function paint(download, state, text = STATES[state], message = "") {
   Object.assign(download, { state, text, message });
+  // Only while leaving would lose something.
+  const listen = [...kept].some(isBusy) ? addEventListener : removeEventListener;
+  listen("beforeunload", warnBeforeLeaving);
   const { entry, result } = download;
   write(entry, download);
   entry.save.hidden = entry.remove.hidden = state !== "complete" && state !== "asked";
@@ -700,7 +711,11 @@ forget.addEventListener("click", () => {
   dropToken();
   queryInput.value = "";
   tokenInput.removeAttribute("aria-invalid");
-  showTokenView("Token forgotten in this tab.");
+  showTokenView(
+    kept.size === 0
+      ? "Token forgotten in this tab."
+      : "Token forgotten in this tab. Running downloads continue, and files stay in this browser until you remove them.",
+  );
 });
 for (const input of [tokenInput, queryInput]) {
   input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
