@@ -3033,3 +3033,36 @@ test("the second click of a double click does nothing on an entry or in the dial
   await says(page, "#downloads-note", "No downloads in this browser.");
   assert.deepEqual(await files(page), {});
 });
+
+test("a file that cannot be read is not deleted by the resume or start again that failed on it", async () => {
+  for (const [mark, act, shown] of [
+    [false, (page) => press(page, "Resume"), KEPT],
+    [true, startAgain, anotherFile("1 KB", "2 KB")],
+  ]) {
+    const page = await seeded([
+      [`${id(1)}.data`, 1024], [`${id(1)}.part`, record(2048)], ...(mark ? [[`${id(1)}.other`, ""]] : []),
+    ]);
+    await page.goto(base);
+    await enter(page, TOKEN);
+    await page.locator("#entries li").waitFor();
+    const before = await files(page);
+    await inWorker(
+      page,
+      `const get = FileSystemDirectoryHandle.prototype.getFileHandle;
+      FileSystemDirectoryHandle.prototype.getFileHandle = function (name, options) {
+        if (name.endsWith(".done")) return Promise.reject(new DOMException("no", "InvalidStateError"));
+        return get.call(this, name, options);
+      };`,
+    );
+
+    await act(page);
+
+    await page.waitForFunction(
+      (selector) => document.querySelector(selector).textContent.startsWith("The browser could not write the file."),
+      ENTRY,
+    );
+    assert.deepEqual(await files(page), before);
+    await says(page, ENTRY, `The browser could not write the file. ${shown}`);
+    await page.context().close();
+  }
+});

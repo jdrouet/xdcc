@@ -162,6 +162,8 @@ async function download({ id, mode, token, pack, announced, reserved }, director
   const fail = async (failure) => {
     if (record === null) {
       close();
+      // What could not be read is kept: the page says so.
+      if (mode !== "new") return { state: "unreadable" };
       await remove(directory, id, [".data", ".part"]).catch(() => {});
       return { state: "failed", ...failure };
     }
