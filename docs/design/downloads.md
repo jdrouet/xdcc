@@ -1,10 +1,10 @@
 # Downloads
 
-Design of the downloads in the web UI, for issues #10 and #12. It adds to the [search page](search-page.md): its tokens, its names and its rules apply here and are not repeated. Progress and cancel (#11) and the queue of a bot (#13) are not designed, only [given a place](#room-for-the-next-stories).
+Design of the downloads in the web UI, for issues #10, #11 and #12. It adds to the [search page](search-page.md): its tokens, its names and its rules apply here and are not repeated. The queue of a bot (#13) is not designed, only [given a place](#room-for-the-next-story).
 
-**Job:** when I have found a pack, I want to get its file on my disk from the same page, so I don't need another program. When it is interrupted, I want it to continue where it stopped, so a network problem doesn't cost me hours.
+**Job:** when I have found a pack, I want to get its file on my disk from the same page, so I don't need another program. When it is interrupted, I want it to continue where it stopped, so a network problem doesn't cost me hours. While it runs, I want to know when it will be ready, and to stop it if it isn't worth the wait.
 
-**State:** built, for #10 and #12: the [daemon part](#daemon-api) and the page.
+**State:** built, for #10 and #12: the [daemon part](#daemon-api) and the page. [Progress](#progress) and [cancelling](#cancelling), for #11, are designed and not built. They need nothing new from the daemon.
 
 ## Decisions
 
@@ -20,6 +20,9 @@ Design of the downloads in the web UI, for issues #10 and #12. It adds to the [s
 | Pack that offers another file | The download stops and the partial file stays, but is never resumed again. "Start again", with a confirmation, or "Remove from browser" | The bot no longer has the rest under that number. What is there stays until the user decides |
 | Partial file of a closed page | Listed as "Interrupted" when the page opens. Nothing resumes by itself then | Opening the page to search must not start a transfer |
 | Forgotten or refused token | Running downloads continue, stored files stay, complete or not. No new attempt without a token | The daemon checks the token when a transfer starts. Losing hours of transfer needs a clearer request |
+| Progress | One line of text in the entry: percentage, speed, time left. No bar | The percentage says the same as a bar, and some screen readers beep or talk while a `<progress>` moves |
+| Cancel | Deletes the partial file, with a confirmation if there is one. "Stop trying" keeps it | A wrong click must not cost hours. With nothing kept, there is nothing to confirm |
+| Download that ends during the confirmation | The dialog closes by itself and nothing is deleted | The question was about a running download. A file that became complete must stay |
 | Writing | `createSyncAccessHandle()` in a worker, `download.js`, not `createWritable()` | Bytes land in the file as they arrive, which resuming needs, and Safari 15.2 has it. `createWritable()` only commits on `close()`, Safari has it from 26, and [WebKit bug 337393](https://bugs.webkit.org/show_bug.cgi?id=337393) leaves a second copy that is never deleted |
 
 ## Worker
@@ -32,6 +35,7 @@ The page sends the token with `postMessage`, and the worker uses it only in the 
 | --- | --- |
 | `{n, token, reserved}` | The answer to `ask`, sent before each automatic attempt: the token of the tab now, and the room that its other downloads still need |
 | `{stop: true}` | "Stop trying". It ends a wait, an ask, a request or a transfer. Once every byte is received and flushed, the download completes all the same |
+| `{cancel: true}` | "Cancel". It stops like `stop`, then deletes the files of the download. See [Cancelling](#cancelling) |
 | `{now: n}` | Ends wait number `n` at once, and is ignored for any other wait. Sent by "Download" on a [matching result](#download) |
 
 `new Worker()` is a trusted types sink. The page creates one policy, `download`, whose `createScriptURL` ignores its input and returns `"download.js"`. A browser without `trustedTypes` gets the plain string. The [content security policy](search-page.md#security) allows no other policy.
@@ -62,6 +66,8 @@ It can also stop there:
 - **The attempts are used up, or the cause can't go away by itself**: the entry says why, with "Resume" and "Remove from browser".
 - **The bot does not continue the file**: "Start again" is offered too.
 - **The pack offers another file**: nothing is written. The partial file stays, and the user starts again with the new file or removes it. "Resume" is never offered for it again, also after a reload.
+
+While the page asks the bot or receives the file, the user can choose "Cancel". The download is then over, and nothing of it is kept.
 
 ## Structure
 
@@ -98,6 +104,13 @@ Network example   Pack #7
 1.4 GB of 2.1 GB are kept in this browser. "Resume"
 continues the download.
 [ Resume ] [ Remove from browser ]
+----------------------------------------------------
+Running.File.mkv
+Size 1.3 GB (1,395,864,371 bytes)   Bot ThirdBot
+Network example   Pack #9
+Downloading. Keep this page open: ...
+62%, 2.4 MB/s, about 4 min left
+[ Cancel ]
 ```
 
 ```html
@@ -126,21 +139,22 @@ continues the download.
 </main>
 ```
 
-A result gets this after its `dl`, and an entry the same with its own buttons:
+A result gets this after its `dl`, and an entry the same with its own buttons. The `progress` line is only in an entry:
 
 ```html
 <p class="state">Complete. Save it to keep it: ...</p>
 <p class="answer">Received from IRC: "<bdi>All slots busy</bdi>"</p>
+<p class="progress">62%, 2.4 MB/s, about 4 min left</p>
 <div class="field"><button type="button">...</button></div>
 ```
 
 In a result, the button comes before the state, so it doesn't move when the text changes. In an entry, the buttons come last.
 
 - **Entries**: the newest first. Each is a `li` with `tabindex="-1"`, the name and a `dl` built like those of a result, without "Last seen".
-- **Order of the buttons**: "Save to disk", "Resume", "Start again", "Stop trying", "Remove from browser", "Dismiss". Only those of the state are shown.
+- **Order of the buttons**: "Save to disk", "Resume", "Start again", "Stop trying", "Cancel", "Remove from browser", "Dismiss". Only those of the state are shown.
 - **Name**: the announced one until the answer arrives, then the one of the answer. An interrupted download keeps the one of its first answer.
 - **Size**: as in a result until the answer arrives, then the exact one without "about", followed by the bytes: "45 MB (47,185,920 bytes)", or "0.5 KB (512 bytes)". An exact size of 0 shows "0 KB".
-- **Result**: its state repeats the text of its entry for as long as the result is on the page. Results of a new search start without state.
+- **Result**: its state repeats the text of its entry for as long as the result is on the page, but not its progress: one place that changes each second is enough. Results of a new search start without state.
 - **"Downloads (n)"**: shown in both views while there are entries. `n` counts them all.
 
 ## States and copy
@@ -169,10 +183,10 @@ With a notice, results have no "Download" button, and searching works as before.
 | --- | --- | --- | --- |
 | Not started | None | Download | No entry |
 | Checking | "Checking the room in the browser." | Show in Downloads | None |
-| Waiting | "Asking the bot for the file. The answer can take 2 minutes. Keep this page open." | Show in Downloads | None |
-| Running | "Downloading. Keep this page open: closing it stops the download. You can then resume it, if the bot can continue a file." | Show in Downloads | None |
+| Waiting | "Asking the bot for the file. The answer can take 2 minutes. Keep this page open." | Show in Downloads | Cancel |
+| Running | "Downloading. Keep this page open: closing it stops the download. You can then resume it, if the bot can continue a file." | Show in Downloads | Cancel |
 | Will resume | "The download was interrupted. {stored} of {size} are kept. The page tries again after {time}, attempt {n} of 5. Keep this page open." | Show in Downloads | Stop trying |
-| Asking again | "Asking the bot to continue the file. The answer can take 2 minutes. Keep this page open." | Show in Downloads | None |
+| Asking again | "Asking the bot to continue the file. The answer can take 2 minutes. Keep this page open." | Show in Downloads | Cancel |
 | Interrupted | {kept}, after the reason if there is one. See [Failures](#failures) | Show in Downloads | Resume, Remove from browser |
 | Not continued | "The bot did not continue the file from where it stopped. It may not be able to. Wait 30 seconds, then choose "Resume" to ask once more, or "Start again" to download the whole file. {stored} of {size} are kept until then." | Show in Downloads | Resume, Start again, Remove from browser |
 | Another file | "The bot now offers another file under this pack number. Nothing of it was added to yours. {stored} of {size} of the first file are kept, but this page cannot complete them. Wait 30 seconds, then choose "Start again" to replace them with the new file, or remove them." | Download | Start again, Remove from browser |
@@ -180,6 +194,7 @@ With a notice, results have no "Download" button, and searching works as before.
 | Complete | "Complete. Save it to keep it: the browser may delete its copy. Saving needs the same room again on your disk." | Show in Downloads | Save to disk, Remove from browser |
 | Asked to save | "The browser was asked to save this file. This page cannot see when it is done: look at the downloads of the browser, and keep this page open until then." | Show in Downloads | Save to disk, Remove from browser |
 | Failed | See [Failures](#failures) | Download | Dismiss |
+| Cancelled | "Cancelled. Nothing of this download is kept in this browser. The bot may need 30 seconds before it can be asked again." | Download | Dismiss |
 | Gone | "This file is no longer in the browser storage. Another tab or the browser may have removed it." | Download | Dismiss |
 | Removed or dismissed | None | Download | No entry |
 
@@ -190,27 +205,97 @@ With a notice, results have no "Download" button, and searching works as before.
 - "Interrupted" has no reason when the page finds the file on opening, and after "Stop trying".
 - "Not continued" lasts until the page closes. The file then opens as "Interrupted", and resuming it tells again.
 - "Another file" lasts until the user starts again or removes the file, also after a reload. An empty file `<identifier>.other` next to the partial one [keeps it](#complete-or-not).
+- "Running" also shows its [progress](#progress), between the state and the buttons.
+- "Cancelled" lasts until the user dismisses it, downloads the same pack again, or reloads the page. The 30 seconds are those for which the daemon reserves a bot after a withdrawn request. A bot that was sending is free at once.
 
 "Asked to save" is never written as "Saved". It lasts until the page closes: a stored file opens as "Complete".
 
 The page finds a file "Gone" when the user saves, resumes or removes it. Another tab's new files appear after a reload: the list isn't kept in step between tabs, except for an entry "In another tab".
 
-Choosing "Download" for a pack whose entry has failed or is gone replaces that entry. For a complete one it starts another download, with its own file: the pack may have changed.
+Choosing "Download" for a pack whose entry has failed, was cancelled or is gone replaces that entry. For a complete one it starts another download, with its own file: the pack may have changed.
 
 Results of a new search don't know the entries. So "Download" first looks for an "Interrupted" or "Will resume" or "In another tab" entry of the same network, bot, pack number and file name, the newest first. The file name of the result matches the name of the entry, which the daemon may have cleaned, or the name that the first result announced, which the record keeps as `announced`. A record without `announced` matches by its name only. If there is one, "Download" resumes it at once, and the result follows that entry. For "Will resume", this ends the wait, the request counts as the next automatic attempt, and "Asking again" is announced. For "In another tab", nothing is asked: the focus goes to the entry. Otherwise it starts a new download. This avoids a second partial file of the same pack. "Not continued" and "Another file" are not looked for: there, "Download" gets the file of the pack as it is now, next to the partial one.
 
+### Progress
+
+The line of a running download has up to three parts, separated by a comma and a space:
+
+| When | Text |
+| --- | --- |
+| First 3 seconds of a transfer | "62%" |
+| From 3 seconds | "62%, 2.4 MB/s" |
+| From 10 seconds | "62%, 2.4 MB/s, about 4 min left" |
+| No new byte for 5 seconds | "62%" |
+| No new byte for 10 seconds | "62%, no data arriving" |
+
+The last two rows win over the first three. Between 5 and 10 seconds the line doesn't speak of a problem: at the end of each file, the daemon can hold the last bytes for 5 seconds. "No data arriving" doesn't name a culprit, as the page can't know it. The line is hidden in every other state.
+
+- **Percentage**: `Math.floor(written * 100 / size)`, in this order of operations. `written` counts all the bytes in the file, also those there before the transfer. Rounded down, so "100%" means that every byte is there. A size of 0 shows no line.
+- **After "Resume"**: the percentage starts from the position, up to 8 MiB [before the end of the partial file](#resuming). So it can be a little lower than before, and is 0% if the partial file had 8 MiB or less: those bytes do arrive again. An automatic attempt goes back by nothing.
+- **Speed**: the bytes added during the last 5 seconds, divided by the time in which they came. It is written like an exact size, followed by "/s": "512 KB/s", "2.4 MB/s".
+- **Time left**: the missing bytes, divided by the average speed of the last 30 seconds, or of the whole transfer if it is shorter. With the 5 seconds of the speed, it would jump all the time.
+
+| Time left | Text |
+| --- | --- |
+| Under 60 seconds | "less than 1 min left" |
+| Up to 59 minutes, after rounding up to the minute | "about 4 min left" |
+| More, rounded up to 10 minutes | "about 1 h left", "about 2 h 10 min left" |
+| 24 hours or more, after rounding | "1 day or more left" |
+
+How to measure:
+
+- The page does it. While at least one download is running, one timer of 1 second notes, for each, the time from `performance.now()` and the last `written` that its worker gave. It then writes the line, only if its text changed. It keeps 30 seconds of notes.
+- The notes start empty with each transfer, when the worker says "running", and the first one is the position. So bytes already there never count in the speed. The line appears at that moment, without waiting for the timer.
+- Both speeds go from the oldest note inside their window to the newest, and need 3 seconds between them. If a hidden tab or a sleeping computer delays the timer, the old notes are out of the window and the speed comes back after 3 seconds, without a false peak.
+- The worker reports at most every 250 ms, instead of every second. With the same period as the timer, a steady transfer would seem to change its speed by a fifth.
+
+### Cancelling
+
+"Cancel" is there in "Waiting", "Running" and "Asking again". It needs no token.
+
+- **Nothing kept** (the last `written` is 0 or unknown): it cancels at once.
+- **Part of the file kept**: it opens the [dialog](#removing-and-starting-again). This is also the case of "Waiting" after "Start again", where the first partial file is still there: confirming deletes it too.
+
+Then:
+
+1. The page sends `cancel` to the worker, hides "Cancel" and the progress, and moves the focus to the entry. The text stays until the worker ends. Meanwhile, the page ignores every message of the worker except its last.
+2. The worker ends the wait, the request or the transfer, as for `stop`. Closing the request stops the bot, or withdraws the request if the bot hasn't offered the file.
+3. Still under the lock, the worker closes the data file, then deletes the data, the partial record and the mark, in that order. It answers `cancelled`, and the page shows "Cancelled".
+
+The download continues while the dialog is open:
+
+| During the confirmation | The dialog | If the user confirms |
+| --- | --- | --- |
+| It is cut and will resume, asks again or runs again | Stays | Cancelled from whatever state it is in, also "Will resume" |
+| It completes | Closes by itself. The entry shows "Complete" | |
+| It ends in any other way: failed, interrupted, not continued, another file | Closes by itself. The entry shows why, and keeps the partial file with "Remove from browser" | |
+
+Races:
+
+- **The file becomes complete before the worker reads `cancel`**: it stays, and the entry shows "Complete". The worker never deletes for `cancel` a file that has its exact size, even if its record could not be written: that one is "Interrupted", as without `cancel`.
+- **The worker had ended in another way when `cancel` was sent**: `cancel` changes nothing. The entry shows how the download ended, with "Remove from browser" if something is kept.
+- **The deletion fails**: the entry is "Interrupted", with the reason "The browser could not remove this file. Another tab may be using it. Try again." "Remove from browser" tries again. If only the record or the mark is left, the next opening deletes it.
+- **The page closes before the deletion**: the partial file is listed as "Interrupted" the next time.
+
+Only the tab that downloads can cancel. Another tab shows "In another tab", then "Gone" once the lock is free. That is why the worker deletes before it frees the lock: a separate removal would have to wait behind the other tab.
+
+Ignore the second click of a double click (`event.detail > 1`) on "Cancel" and "Dismiss". They take the same place one after the other, and "Cancelled" would vanish before it is read.
+
 ### Removing and starting again
 
-One dialog serves four cases. Its title, text and second button change:
+One dialog serves five cases. Its title, text and second button change:
 
 | Case | Title | Text | Buttons |
 | --- | --- | --- | --- |
 | Complete file | "Remove this file from the browser?" | Below | Keep, Remove |
 | Partial file | "Remove this incomplete download?" | "{name} is incomplete. The {stored} kept in this browser will be deleted. This cannot be undone." | Keep, Remove |
+| [Cancel](#cancelling) | "Cancel this download?" | "{name} is incomplete. The part kept in this browser will be deleted. This cannot be undone. To keep it, close this page instead. That stops every download of this page. You can resume them later, if the bots can continue a file." | Keep, Cancel download |
 | Start again, after "Not continued" | "Start this download again?" | "{name} will be downloaded from the beginning. The {stored} kept in this browser will be deleted when the bot sends the file. This cannot be undone." | Keep, Start again |
 | Start again, after "Another file" | "Download the new file instead?" | "The file that the bot now offers will be downloaded from the beginning. The {stored} of {name} kept in this browser will be deleted when the bot sends it. This cannot be undone." | Keep, Start again |
 
 For a complete file, the dialog says: "{name} will be deleted from the browser. This cannot be undone. If you saved it, first check that the browser has finished, and that the file on your disk has {n} bytes."
+
+To cancel, the text gives no size: it would grow while the dialog is open. If the partial file is marked "Another file", leave out everything from "To keep it", as it can't be resumed.
 
 "Keep" has the focus. Escape does the same. If the browser can't delete the file, the entry stays with "The browser could not remove this file. Another tab may be using it. Try again."
 
@@ -357,7 +442,7 @@ They start when a transfer is cut after the file started, in a page that is stil
 
 ### Several tabs
 
-- A download holds an exclusive Web Lock named after its identifier, from before its file exists until it is complete, failed or interrupted, also while it waits for the next attempt. The browser frees it when the tab closes or crashes.
+- A download holds an exclusive Web Lock named after its identifier, from before its file exists until it is complete, failed, interrupted or cancelled, also while it waits for the next attempt. The browser frees it when the tab closes or crashes.
 - On opening, for a file without a record, the page shows "In another tab" if the lock is held and there is a partial record, and nothing if there is none. It queues for the lock in both cases: right after a reload, the old worker may still hold it. With the lock, it reads the files again and applies the table above.
 - "Resume", "Start again" and the removal of a partial file ask for the lock with `ifAvailable`. If another tab has it, nothing is written or deleted, the entry shows "In another tab", and the worker queues as on opening. It doesn't resume by itself when the lock comes: it shows what it finds. The removal of a complete file that another tab holds shows "The browser could not remove this file. Another tab may be using it. Try again."
 - With the lock, they read the files again before anything else, as another tab may have changed them. A file that is now complete is shown as "Complete", and is neither resumed nor deleted. One that is absent is "Gone". Otherwise the position comes from the size just read.
@@ -391,12 +476,15 @@ Rules, because the file is hostile and a `blob:` address belongs to the origin o
 ## Focus and announcements
 
 - "Download" keeps the focus and becomes "Show in Downloads". That one moves the focus to the entry.
-- "Downloads (n)" moves the focus to the "Downloads" heading. So do "Dismiss" and a confirmed removal. "Keep" gives the focus back to the button that opened the dialog. A confirmed "Start again" moves it to the entry.
+- "Downloads (n)" moves the focus to the "Downloads" heading. So do "Dismiss" and a confirmed removal. "Keep" gives the focus back to the button that opened the dialog. A confirmed "Start again" moves it to the entry, and so does a cancel, with or without the dialog.
 - Nothing else moves the focus. A download that ends, or a list that loads, never does. The one exception is the `401`, as for a search.
 - If the focused button disappears because the state changed, move the focus to the entry.
+- When the dialog closes, by itself or by "Keep", the button that opened it may be gone. If the focus is then on nothing, move it to the entry. Not otherwise: after a `401` it is in the token input.
 - At each change of state, write "{name}: {text}" in `downloads-status`, with the message from IRC if there is one. It is the only live region: the `.state` texts are not, or everything would be said twice.
+- The progress is never announced, and its line is no live region. A screen reader can read it at any time.
+- "Complete", "Cancelled" and each failure are announced once, when they happen. An open dialog makes the rest of the page inert, so a screen reader would miss them. While a dialog is open, hold the last announcement of each download, and write them together in `downloads-status` once it has closed, separated by a space.
 - Automatic attempts would talk too much. Announce the first "Will resume", then "Running" once, then only the state where they stop or "Complete", also after later cuts. A "Download" that ends a wait also announces "Asking again". The text of the entry still changes each time.
-- Buttons repeat in the lists, so each has an `aria-label` that starts with its visible text: "Download {name}", "Save to disk {name}", "Resume {name}". Update both together.
+- Buttons repeat in the lists, so each has an `aria-label` that starts with its visible text: "Download {name}", "Save to disk {name}", "Resume {name}", "Cancel {name}". Update both together.
 - Tab order is the order of the page: header, view, entries. Everything works with Tab, Enter, Space, and Escape in the dialog.
 
 ## Visual design
@@ -405,21 +493,21 @@ No new token.
 
 - **Header**: `.brand` gets `margin-right: auto`, so both buttons stay on the right and wrap together on a phone.
 - **Notice**: `1px solid var(--border)`, `--radius`, `--space-4` of padding, `--text` on `--bg`. It is information, not an error.
-- **State**: `0.875rem`, `--text`, or `--error` for "Failed", "Gone", "Not continued", "Another file", and "Interrupted" with a reason. "Interrupted" without a reason and "Will resume" are no errors. `--space-2` above and below. The message from IRC is `--muted`.
+- **State**: `0.875rem`, `--text`, or `--error` for "Failed", "Gone", "Not continued", "Another file", and "Interrupted" with a reason. "Interrupted" without a reason, "Will resume" and "Cancelled" are no errors. `--space-2` above and below. The message from IRC is `--muted`.
+- **Progress**: `0.875rem`, `--text`, `--space-2` below, `font-variant-numeric: tabular-nums` so the line moves less. It wraps if needed. "No data arriving" keeps the same colour: it is no failure yet.
 - **Buttons**: the existing plain style. "Search" stays the only filled button. Buttons of an entry are in a `.field`, so they wrap.
 - **Dialog**: `--bg`, `--text`, `1px solid var(--border)`, `--radius`, `--space-4` of padding, `max-width: min(32rem, calc(100% - 2rem))`. Long names wrap. It scrolls inside when the screen is small.
 - **`.unseen`**: hidden from the eye, read by screen readers: `position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap`.
 
 There is still no breakpoint. At 320px wide, buttons take several lines and nothing scrolls sideways.
 
-## Room for the next stories
+## Room for the next story
 
-- **#11**: percentage, speed and time left go between the state and the buttons of an entry. They count the bytes already there, so a resumed download doesn't restart at 0%. "Cancel" is the button of "Waiting", "Asking again" and "Running". It deletes the partial file, where "Stop trying" keeps it.
 - **#13**: waiting in the queue of a bot is another state between "Waiting" and "Running". `bot_queued` then no longer ends an attempt.
 
 ## Browser support
 
-From the MDN [browser-compat-data](https://github.com/mdn/browser-compat-data) (files `FileSystemFileHandle`, `StorageManager`, `Window`, `LockManager` in `api/`, `a` in `html/elements/`), read on 1 January 2027. First version with each:
+From the MDN [browser-compat-data](https://github.com/mdn/browser-compat-data) (files `FileSystemFileHandle`, `StorageManager`, `Window`, `LockManager`, `HTMLDialogElement`, `Performance` in `api/`, `a` in `html/elements/`, `font-variant-numeric` in `css/properties/`), read on 1 and 2 January 2027. First version with each:
 
 | Function | Chrome | Firefox | Safari |
 | --- | --- | --- | --- |
@@ -430,8 +518,13 @@ From the MDN [browser-compat-data](https://github.com/mdn/browser-compat-data) (
 | `<a download>` | 14 | 20 | 10.1, iOS 13 |
 | `showSaveFilePicker` | 86 | no | no |
 | `beforeunload` | 1 | 1 | 3, not on iOS |
+| `<dialog>`: `showModal`, `close`, `close` event | 37 | 98 | 15.4 |
+| `performance.now` | 24 | 15 | 8 |
+| `font-variant-numeric` | 52 | 34 | 9.1 |
 
 So Safari before 15.4 gets the "Missing storage functions" notice. Safari before 17 has no `estimate()`, so the page can't check the room there.
+
+Progress and cancelling use no function that the page doesn't already need, except the last two rows. `Intl.DurationFormat` would write the time left, but Firefox only has it from 136, and the four texts above don't need it.
 
 Also known, from MDN and the WebKit bug tracker:
 
@@ -447,6 +540,7 @@ Not verified:
 
 1. Saving a stored file of several GB with `<a download>` keeps the memory low in Firefox and Safari. In Chromium, 1 GiB did.
 2. What a phone does to the download when the page is in the background.
+3. That a screen reader says the announcements held during a dialog, once it has closed.
 
 ## Acceptance checks
 
@@ -482,12 +576,26 @@ Not verified:
 30. A bot that loses the last bytes at each cut, but always sends new ones, completes the file after more than 5 attempts. A bot that sends again only what the page had gets 5. With one new byte each time, the page stops after 50.
 31. A `206` from another position, or a `200` when a position above 0 was asked, writes nothing and is not tried again.
 32. An attempt whose timer is late happens once, and the next wait starts from its end.
+33. A running download shows its percentage at once, its speed from 3 seconds and its time left from 10, in the formats of [Progress](#progress). At a steady 1 MB/s, the line says "1 MB/s".
+34. When the bot goes silent, the speed and the time left are gone after 5 seconds, and "no data arriving" shows after 10. They come back with the bytes.
+35. A download resumed by itself at 60% starts at 60%, and its first speed doesn't count the bytes already there. After "Resume", it starts at most 8 MiB lower.
+36. "Cancel" in "Waiting", with nothing kept, opens no dialog, closes the request and shows "Cancelled". The fake bot gets the withdrawal.
+37. "Cancel" in "Running", confirmed, closes the connection of the fake bot and leaves no `.data`, `.part` or `.other`. The same in "Asking again". After a reload, no entry is left. "Keep" and Escape change nothing, and the download continues.
+38. A file that completes while the dialog is open closes it, is "Complete" and can be saved. So is one that completes between the confirmation and the worker. A failure while the dialog is open closes it and keeps the partial file.
+39. A cut while the dialog is open leaves it open. Confirming then cancels, and no other request follows.
+40. After "Cancel", in every case above, the focus is on the entry. When the dialog closes by itself too.
+41. "Download" after "Cancelled" starts from 0 and replaces the entry. "Dismiss" removes it. A double click on "Cancel" leaves "Cancelled" on the page.
+42. While a file downloads, `downloads-status` doesn't change. It gets "Complete", a failure or "Cancelled" once, also when that happened behind a dialog.
+43. With two tabs, "Cancel" in the first turns "In another tab" into "Gone" in the second.
+44. Three downloads in different states each show their own text and progress. Cancelling one doesn't touch the others. At 320px wide, nothing scrolls sideways.
 
-These run in Chromium. Checks 20, 21, 30 and 32 need a controlled clock. Try checks 2, 3, 7, 11 and 22 by hand in Firefox and Safari, and 15, 16 and 19 with a screen reader.
+These run in Chromium. Checks 20, 21, 30, 32, 33 and 34 need a controlled clock. Try checks 2, 3, 7, 11, 22, 33 and 37 by hand in Firefox and Safari, and 15, 16, 19, 40 and 42 with a screen reader.
 
 ## Affected surfaces
 
 #12 changed `page.js`, `download.js` and the browser tests. `index.html` and `page.css` needed nothing new.
+
+#11 touches `page.js` (entries, dialog, announcements), `download.js` (`cancel`, the rate of its reports), `page.css` (`.progress`) and the browser tests. `index.html` and the daemon should need nothing. `README.md` and [ADR 0003](../adr/0003-relay-downloads-to-the-browser.md) need the new end of a download. The architect checks this against the code.
 
 ### Daemon API
 
@@ -508,7 +616,7 @@ The page asks with `cache: "no-store"`, so that the HTTP cache of the browser ne
 
 None blocks the work. The defaults above apply unless the product manager prefers otherwise:
 
-1. **Does "Forget token" stop the running downloads?** Default: no, and the page says so. Once #11 has "Cancel", it can also offer to stop them.
+1. **Does "Forget token" stop the running downloads?** Default: no, and the page says so. "Cancel" works without a token, for the user who wants to stop them.
 2. **Does "Forget token" remove the stored files, complete or not?** Default: no, and the page says so. On a borrowed computer, the user has to remove them.
 3. **Refuse a file when the browser reports too little room, although the report can be wrong above 10 GiB?** Default: yes, as the story asks. A "Try anyway" button would be the alternative.
 4. **Is it enough that the browser, not the page, tells when a save is done?** Default: yes.
