@@ -223,7 +223,10 @@ function element(tag, ...children) {
 function button(label, action) {
   const node = element("button", label);
   node.type = "button";
-  node.addEventListener("click", action);
+  node.addEventListener("click", (event) => {
+    // The second click of a double click.
+    if (event.detail <= 1) action();
+  });
   return node;
 }
 
@@ -274,9 +277,7 @@ function item(pack) {
   time.dateTime = seen.toISOString();
   const node = card(pack, ["Last seen", time]);
   const result = { ...stateLines(), download: null, name: clean(pack.file_name) };
-  result.button = button("Download", (event) => {
-    // The second click of a double click.
-    if (event.detail > 1) return;
+  result.button = button("Download", () => {
     const { download } = result;
     if (download === null || offersDownload(download)) {
       startDownload(pack, result);
@@ -508,7 +509,9 @@ function ask(heading, text, choice, action) {
   removeTitle.textContent = heading;
   removeText.replaceChildren(...text);
   removeButton.textContent = choice;
-  removeButton.onclick = () => {
+  removeButton.onclick = (event) => {
+    // A double click on the button that opened the dialog can end here.
+    if (event.detail > 1) return;
     removeDialog.close();
     action();
   };

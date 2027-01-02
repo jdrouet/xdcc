@@ -3006,3 +3006,30 @@ test("what happens behind a dialog is said once it closes", async () => {
     await page.context().close();
   }
 });
+
+test("the second click of a double click does nothing on an entry or in the dialog", async () => {
+  const page = await oneStored();
+  await page.evaluate(() => {
+    const real = FileSystemDirectoryHandle.prototype.getFileHandle;
+    window.reads = 0;
+    // Each save starts with one.
+    FileSystemDirectoryHandle.prototype.getFileHandle = function (...given) {
+      window.reads += 1;
+      return real.apply(this, given);
+    };
+  });
+
+  await control(page, "Save to disk").dblclick();
+
+  await says(page, ENTRY, ASKED);
+  assert.equal(await page.evaluate(() => window.reads), 1);
+
+  await press(page, "Remove from browser");
+  await control(page, "Remove").dispatchEvent("click", { detail: 2 });
+  assert.equal(await dialog(page).isVisible(), true);
+  assert.equal((await storedNames(page)).length, 2);
+
+  await control(page, "Remove").press("Enter");
+  await says(page, "#downloads-note", "No downloads in this browser.");
+  assert.deepEqual(await files(page), {});
+});
