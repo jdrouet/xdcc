@@ -6,7 +6,7 @@ const FLUSH = 4 * 1024 * 1024;
 // After a crash, this much at the end of a file may never have been written.
 const REWIND = 8 * 1024 * 1024;
 // The codes of this worker, which an answer must not pass for.
-const OWN = ["401", "unreachable", "no_size", "cut", "full", "write", "no_room", "no_exact_room", "no_rest_room", "not_rest"];
+const OWN = ["401", "unreachable", "no_size", "cut", "full", "write", "no_room", "no_exact_room", "no_rest_room", "not_rest", "not_removed"];
 // Before each automatic attempt, by the attempts in a row that added nothing.
 const WAITS = [35_000, 60_000, 120_000, 240_000, 300_000];
 const MOST_ATTEMPTS = 50;
@@ -115,11 +115,14 @@ async function download({ id, mode, token, pack, announced, reserved }, director
   // The largest the file has been.
   let best = 0;
   let stopped = false;
+  // A stop after which the files are deleted.
+  let cancelled = false;
   let controller = null;
   // Ends the wait for the timer or for the token.
   let expect = () => {};
   listener = (message) => {
-    if (!message.stop) return expect(message);
+    if (!message.stop && !message.cancel) return expect(message);
+    cancelled ||= message.cancel === true;
     stopped = true;
     controller?.abort();
     expect(null);
@@ -160,16 +163,28 @@ async function download({ id, mode, token, pack, announced, reserved }, director
     }
   };
   const fail = async (failure) => {
+    if (record !== null) stored = handle?.getSize() ?? stored;
+    close();
+    const interrupted = (why) => ({ state: "interrupted", record, stored, other, ...why });
+    // Without a record, only a new download knows that the files are not a complete one.
+    const ours = record === null ? mode === "new" : stored !== record.size;
+    if (cancelled && ours) {
+      try {
+        await remove(directory, id, [".data"]);
+      } catch {
+        if (record !== null) return interrupted({ code: "not_removed" });
+      }
+      await remove(directory, id, [".part"]).catch(() => {});
+      await remove(directory, id, [".other"]).catch(() => {});
+      return { state: "cancelled" };
+    }
     if (record === null) {
-      close();
       // What could not be read is kept: the page says so.
-      if (mode !== "new") return { state: "unreadable" };
+      if (!ours) return { state: "unreadable" };
       await remove(directory, id, [".data", ".part"]).catch(() => {});
       return { state: "failed", ...failure };
     }
-    stored = handle?.getSize() ?? stored;
-    close();
-    return { state: "interrupted", record, stored, other, ...failure };
+    return interrupted(failure);
   };
 
   // One request, and its bytes into the data file. Resolves to null once the file is whole, else to the failure.

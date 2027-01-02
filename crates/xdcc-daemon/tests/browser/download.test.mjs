@@ -2180,7 +2180,7 @@ const listen = (page) =>
         super(url);
         window.workers.push(this);
         this.addEventListener("message", ({ data }) => {
-          if (["complete", "interrupted", "failed"].includes(data.state)) window.ended.push(data.state);
+          if (["complete", "interrupted", "failed", "cancelled"].includes(data.state)) window.ended.push(data.state);
         });
       }
     };
@@ -3065,4 +3065,133 @@ test("a file that cannot be read is not deleted by the resume or start again tha
     await says(page, ENTRY, `The browser could not write the file. ${shown}`);
     await page.context().close();
   }
+});
+
+const cancel = (page) =>
+  page.evaluate(() => {
+    const worker = window.workers.at(-1);
+    worker.addEventListener("message", ({ data }) => (window.last = data));
+    worker.postMessage({ cancel: true });
+  });
+
+/** The one last message of the worker, which has freed its lock. */
+async function ended(page) {
+  await page.waitForFunction(() => window.ended.length > 0);
+  assert.equal(await page.evaluate(async () => (await navigator.locks.query()).held.length), 0);
+  return page.evaluate(() => window.ended);
+}
+
+const requested = (page, count) =>
+  page.waitForFunction((count) => window.told.filter((m) => "request" in m).length === count, count);
+
+const unanswered = `const post = postMessage;
+  self.postMessage = (message) => {
+    if (message.state === "ask") return told.postMessage({ asked: true });
+    post(message);
+  };`;
+
+const refuseRemoval = `const drop = FileSystemDirectoryHandle.prototype.removeEntry;
+  FileSystemDirectoryHandle.prototype.removeEntry = function (name) {
+    if (name.endsWith(".data")) return Promise.reject(new DOMException("no", "NoModificationAllowedError"));
+    return drop.call(this, name);
+  };`;
+
+test("a cancel deletes the files from wherever the transfer is, and nothing is asked after it", async () => {
+  const startingAgain = async () => {
+    const page = await seeded([[`${id(1)}.data`, K], [`${id(1)}.part`, record(2 * K)], [`${id(1)}.other`, ""]]);
+    await page.goto(base);
+    await enter(page, TOKEN);
+    await scripted(page, ["hang"]);
+    await startAgain(page);
+    await requested(page, 1);
+    return page;
+  };
+  for (const [requests, reach] of [
+    [1, async () => {
+      const page = await downloading([10 * K]);
+      await willResume(page, "10 KB", "100 KB", 1);
+      return page;
+    }],
+    [1, async () => {
+      const page = await downloading([10 * K], { more: unanswered });
+      await tick(page, 1);
+      await page.waitForFunction(() => window.told.some((m) => m.asked));
+      return page;
+    }],
+    [1, async () => {
+      const page = await downloading(["hang"], { more: refuseRemoval });
+      await requested(page, 1);
+      return page;
+    }],
+    [2, async () => {
+      const page = await downloading([10 * K, "hang"]);
+      await tick(page, 1);
+      await requested(page, 2);
+      return page;
+    }],
+    [1, async () => {
+      const page = await downloading([{ stall: 10 * K }]);
+      await hasBytes(page, 10 * K);
+      return page;
+    }],
+    [1, startingAgain],
+  ]) {
+    const page = await reach();
+
+    await cancel(page);
+
+    assert.deepEqual(await ended(page), ["cancelled"]);
+    assert.deepEqual(await files(page), {});
+    assert.equal((await froms(page)).length, requests);
+    await page.context().close();
+  }
+});
+
+test("a cancel never deletes a file that has every byte, and says when it cannot delete", async () => {
+  // The end of the answer waits for the cancel.
+  const held = `const read = ReadableStreamDefaultReader.prototype.read;
+    ReadableStreamDefaultReader.prototype.read = async function () {
+      const chunk = await read.call(this);
+      if (chunk.done) {
+        told.postMessage({ done: true });
+        await new Promise((go) => addEventListener("message", ({ data }) => data.cancel && go()));
+      }
+      return chunk;
+    };`;
+  const noRecord = `const open = FileSystemFileHandle.prototype.createSyncAccessHandle;
+    FileSystemFileHandle.prototype.createSyncAccessHandle = function () {
+      if (this.name.endsWith(".done")) return Promise.reject(new DOMException("no", "InvalidStateError"));
+      return open.call(this);
+    };`;
+  for (const [steps, more, state, code, kept] of [
+    [[100 * K], held, "complete", undefined, [".data", ".done"]],
+    [[100 * K], held + noRecord, "interrupted", "write", [".data", ".part"]],
+    [[{ stall: 10 * K }], refuseRemoval, "interrupted", "not_removed", [".data", ".part"]],
+  ]) {
+    const page = await downloading(steps, { more });
+    if (more === refuseRemoval) await hasBytes(page, 10 * K);
+    else await page.waitForFunction(() => window.told.some((m) => m.done));
+
+    await cancel(page);
+
+    assert.deepEqual(await ended(page), [state]);
+    assert.equal(await page.evaluate(() => window.last.code), code);
+    assert.deepEqual((await storedNames(page)).map((name) => name.slice(36)), kept);
+    assert.equal((await files(page))[(await storedNames(page))[0]], kept.includes(".done") || code === "write" ? 100 * K : 10 * K);
+    await page.context().close();
+  }
+});
+
+test("a cancel of a tab that waits for the file of another deletes nothing", async () => {
+  const page = await interrupted();
+  await listen(page);
+  await lock(page, id(1));
+  await press(page, "Resume");
+  await says(page, ENTRY, ELSEWHERE);
+
+  await cancel(page);
+  await page.evaluate(() => window.release());
+
+  await says(page, ENTRY, KEPT);
+  assert.deepEqual(await files(page), ofPartial(1024, 2048));
 });
