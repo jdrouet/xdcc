@@ -30,6 +30,15 @@ const offers = new Map();
 /** The offers the daemon may ask to resume, by port. */
 const ports = new Map();
 const transfers = new Set();
+const awaited = new Map();
+
+/** Resolves once `bot` gets the private message `text`. The pace of the daemon can delay it. */
+export function received(bot, text) {
+  return bounded(
+    new Promise((got) => awaited.set(`${bot} ${text}`, got)),
+    `${bot} to get ${text}`,
+  );
+}
 
 /**
  * Makes `bot` offer `name` to its next request. Resolves to the connection of the daemon,
@@ -101,6 +110,7 @@ function fakeIrc(announced) {
       if (command === "USER") send(":irc.example 001 finder :Welcome");
       if (command === "PING") send(`PONG ${argument}`);
       if (command === "QUIT") socket.end();
+      if (command === "PRIVMSG") awaited.get(`${argument} ${line.slice(line.indexOf(" :") + 2)}`)?.();
       const resume = /^PRIVMSG (\S+) :\u0001DCC RESUME file\.ext (\d+) (\d+)\u0001$/.exec(line);
       if (resume) accept(resume[1], Number(resume[2]), Number(resume[3]), send);
       if (command === "PRIVMSG" && line.includes(" :XDCC SEND #")) {

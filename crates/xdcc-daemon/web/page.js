@@ -60,7 +60,12 @@ const STATES = {
   asked:
     "The browser was asked to save this file. This page cannot see when it is done: look at the downloads of the browser, and keep this page open until then.",
   gone: "This file is no longer in the browser storage. Another tab or the browser may have removed it.",
+  cancelled:
+    "Cancelled. Nothing of this download is kept in this browser. The bot may need 30 seconds before it can be asked again.",
 };
+const REMOVAL_FAILED = "The browser could not remove this file. Another tab may be using it. Try again.";
+// The messages after which a worker goes on.
+const ONGOING = ["waiting", "running", "progress", "retry", "ask", "elsewhere"];
 const CUT =
   "The connection closed before the end of the file. This page cannot know why: it can be the bot, the daemon or your connection. The logs of the daemon may say more.";
 const UNKNOWN = "The daemon could not start the download. Try again. If it continues, check the logs of the daemon.";
@@ -94,6 +99,7 @@ const FAILURES = new Map([
   ["cut", CUT],
   ["full", "The browser storage is full. Remove stored files from the browser, or free some space on this disk."],
   ["write", "The browser could not write the file."],
+  ["not_removed", REMOVAL_FAILED],
   [
     "not_rest",
     "The answer is not the rest of this file. If the daemon is behind a proxy, make it pass the Range header on.",
@@ -196,7 +202,7 @@ function progressText({ notes, written, size: bytes }) {
 }
 
 function showProgress(download) {
-  const text = download.state === "running" ? progressText(download) : "";
+  const text = download.state === "running" && !download.cancelling ? progressText(download) : "";
   const { progress } = download.entry;
   if (progress.textContent !== text) progress.textContent = text;
   progress.hidden = text === "";
@@ -290,7 +296,7 @@ function item(pack) {
   return node;
 }
 
-const isOver = ({ state }) => state === "failed" || state === "gone";
+const isOver = ({ state }) => state === "failed" || state === "gone" || state === "cancelled";
 
 // The states that have a partial file.
 const isPartial = ({ state }) => state === "interrupted" || state === "not_resumed" || state === "other_file";
@@ -298,9 +304,10 @@ const isPartial = ({ state }) => state === "interrupted" || state === "not_resum
 // "Download" on the result then starts a new download.
 const offersDownload = (download) => isOver(download) || download.state === "other_file";
 
-// An interrupted download with a reason is an error too.
+// An interrupted download with a reason is an error too. A cancel is not: the user asked for it.
 const isError = (download) =>
-  offersDownload(download) || download.state === "not_resumed" || (download.state === "interrupted" && download.reason);
+  download.state !== "cancelled" &&
+  (offersDownload(download) || download.state === "not_resumed" || (download.state === "interrupted" && download.reason));
 
 function write(lines, download) {
   lines.state.textContent = download?.text ?? "";
@@ -319,6 +326,9 @@ function warnBeforeLeaving(event) {
 const holdsRoom = ({ state }) => state === "running" || state === "retry" || state === "asking";
 
 const isBusy = (download) => download.state === "checking" || download.state === "waiting" || holdsRoom(download);
+
+// The download whose cancel the dialog asks about, null when it asks about something else.
+let confirming = null;
 
 // A modal dialog silences the live region: the last text of each download waits for its end.
 const held = new Map();
@@ -344,10 +354,11 @@ function paint(download, state, text = STATES[state], message = "") {
   entry.remove.hidden = entry.save.hidden && !isPartial(download);
   entry.resume.hidden = state !== "interrupted" && state !== "not_resumed";
   entry.again.hidden = state !== "not_resumed" && state !== "other_file";
-  entry.stop.hidden = state !== "retry";
+  entry.stop.hidden = state !== "retry" || download.cancelling;
+  entry.cancel.hidden = !["waiting", "running", "asking"].includes(state) || download.cancelling;
   entry.dismiss.hidden = !isOver(download);
   const name = clean(download.name);
-  for (const node of [entry.save, entry.resume, entry.again, entry.stop, entry.remove, entry.dismiss]) label(node, name);
+  for (const node of [entry.save, entry.resume, entry.again, entry.stop, entry.cancel, entry.remove, entry.dismiss]) label(node, name);
   // The focused button is gone: stay on its entry.
   if (entry.node.contains(focused) && focused.hidden) entry.node.focus();
   // Automatic attempts would talk too much: of what repeats, each state is said once.
@@ -364,6 +375,8 @@ function paint(download, state, text = STATES[state], message = "") {
     write(result, download);
     label(result.button, result.name, offersDownload(download) ? "Download" : "Show in Downloads");
   }
+  // There is nothing left to cancel.
+  if (confirming === download && !isBusy(download)) removeDialog.close();
 }
 
 function countDownloads() {
@@ -468,14 +481,12 @@ function work(job, receive) {
     receive({ state: "crashed" });
   };
   worker.onmessage = ({ data }) => {
-    if (!["waiting", "running", "progress", "retry", "ask", "elsewhere"].includes(data.state)) worker.terminate();
+    if (!ONGOING.includes(data.state)) worker.terminate();
     receive(data);
   };
   worker.postMessage(job);
   return worker;
 }
-
-const REMOVAL_FAILED = "The browser could not remove this file. Another tab may be using it. Try again.";
 
 // What a worker found in the storage, or that another tab has it.
 function found(download, data) {
@@ -505,7 +516,8 @@ function removeStored(download) {
 }
 
 // "Keep" has the focus. `action` runs on the other button.
-function ask(heading, text, choice, action) {
+function ask(heading, text, choice, action, cancelOf = null) {
+  confirming = cancelOf;
   removeTitle.textContent = heading;
   removeText.replaceChildren(...text);
   removeButton.textContent = choice;
@@ -536,6 +548,34 @@ function confirmRemoval(download) {
     ],
     "Remove",
     () => removeStored(download),
+  );
+}
+
+function cancelDownload(download) {
+  download.cancelling = true;
+  download.worker.postMessage({ cancel: true });
+  paint(download, download.state, download.text, download.message);
+  download.entry.node.focus();
+}
+
+function confirmCancel(download) {
+  // 0 or unknown: nothing to lose.
+  if (!(download.written > 0)) {
+    cancelDownload(download);
+    return;
+  }
+  const keep = download.other
+    ? ""
+    : " To keep it, close this page instead. That stops every download of this page. You can resume them later, if the bots can continue a file.";
+  ask(
+    "Cancel this download?",
+    [
+      fileNameText(download),
+      ` is incomplete. The part kept in this browser will be deleted. This cannot be undone.${keep}`,
+    ],
+    "Cancel download",
+    () => cancelDownload(download),
+    download,
   );
 }
 
@@ -598,9 +638,10 @@ function addEntry(pack, download) {
   entry.resume = button("Resume", () => transfer(download, "resume"));
   entry.again = button("Start again", () => confirmStartAgain(download));
   entry.stop = button("Stop trying", () => download.worker.postMessage({ stop: true }));
+  entry.cancel = button("Cancel", () => confirmCancel(download));
   entry.remove = button("Remove from browser", () => confirmRemoval(download));
   entry.dismiss = button("Dismiss", () => forgetDownload(download));
-  node.append(entry.state, entry.answer, entry.progress, field(entry.save, entry.resume, entry.again, entry.stop, entry.remove, entry.dismiss));
+  node.append(entry.state, entry.answer, entry.progress, field(entry.save, entry.resume, entry.again, entry.stop, entry.cancel, entry.remove, entry.dismiss));
   download.entry = entry;
   kept.add(download);
   const older = [...entries.children].find((other) => Number(other.dataset.started) < download.started);
@@ -622,7 +663,10 @@ function follow(download, job) {
   // The token that the worker has.
   let sent = job.token;
   download.told = undefined;
+  download.cancelling = false;
   download.worker = work(job, (data) => {
+    // Once cancelled, only the end of the worker matters.
+    if (download.cancelling && ONGOING.includes(data.state)) return;
     if (data.state === "waiting") {
       paint(download, resuming || data.again ? "asking" : "waiting");
     } else if (data.state === "progress") {
@@ -634,6 +678,8 @@ function follow(download, job) {
       describe(download, data.record);
       download.notes = [[performance.now(), data.written]];
       paint(download, "running");
+    } else if (data.state === "cancelled") {
+      paint(download, "cancelled");
     } else if (data.state === "retry") {
       download.told ??= new Set();
       describe(download, data.record);
@@ -999,6 +1045,11 @@ more.addEventListener("click", showMore);
 showDownloads.addEventListener("click", () => downloadsTitle.focus());
 keepButton.addEventListener("click", () => removeDialog.close());
 removeDialog.addEventListener("close", () => {
+  // The button that opened it may be gone. The browser then leaves the focus in the closed dialog.
+  const { activeElement } = document;
+  if (confirming && (activeElement === document.body || removeDialog.contains(activeElement))) {
+    confirming.entry.node.focus();
+  }
   if (held.size === 0) return;
   downloadsStatus.textContent = [...held.values()].join(" ");
   held.clear();

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { cleanup040 } from "./cleanup-0.4.0.js";
-import { TOKEN, asked, base, bounded, enter, expectDialog, focused, front, json, offer, open, restartDaemon, says, search, signedIn, start } from "./harness.mjs";
+import { TOKEN, asked, base, bounded, enter, expectDialog, focused, front, json, offer, open, received, restartDaemon, says, search, signedIn, start } from "./harness.mjs";
 
 // A bot gives one file at a time, and stays reserved after a failure: one per download.
 const FILES = {
@@ -41,6 +41,11 @@ const FILES = {
   ThriceBot: "made up thrice.bin",
   OddBot: "made up odd: part?.bin",
   ProgressBot: "made up progress.bin",
+  WithdrawBot: "made up withdraw.bin",
+  RunBot: "made up run.bin",
+  LostBot: "made up lost.bin",
+  EndBot: "made up end.bin",
+  ThreeBot: "made up three.bin",
 };
 
 start({
@@ -2698,8 +2703,16 @@ const PARTIAL_STATES = {
       await willResume(page, "10 KB", "100 KB", 1);
     },
   },
+  running: {
+    buttons: ["Cancel"],
+    reach: async (page) => {
+      await scripted(page, [{ stall: 10 * K }]);
+      await press(page, "Resume");
+      await says(page, ENTRY, RUNNING);
+    },
+  },
   "asking-again": {
-    buttons: [],
+    buttons: ["Cancel"],
     reach: async (page) => {
       await page.route("**/api/download*", () => {});
       await press(page, "Resume");
@@ -2759,7 +2772,7 @@ async function partialNamed(name) {
   return page;
 }
 
-const dialogButtons = ["Remove from browser", "Start again"];
+const dialogButtons = ["Remove from browser", "Start again", "Cancel"];
 
 test("each state of a partial file is announced once and fits a screen of 320px", async () => {
   for (const colorScheme of ["light", "dark"]) {
@@ -2877,7 +2890,8 @@ test("screenshots of a partial file", { skip: !screenshots && "XDCC_SCREENSHOTS 
           // The removal of a partial file looks the same from every state.
           if (opener === "Remove from browser" && state !== "interrupted") continue;
           await press(page, opener);
-          await page.screenshot({ path: path(opener === "Start again" ? `start-again-${state}` : "remove-partial") });
+          const names = { "Start again": `start-again-${state}`, Cancel: `cancel-${state}` };
+          await page.screenshot({ path: path(names[opener] ?? "remove-partial") });
           await press(page, "Keep");
         }
       }
@@ -3194,4 +3208,284 @@ test("a cancel of a tab that waits for the file of another deletes nothing", asy
 
   await says(page, ENTRY, KEPT);
   assert.deepEqual(await files(page), ofPartial(1024, 2048));
+});
+
+const CANCELLED =
+  "Cancelled. Nothing of this download is kept in this browser. The bot may need 30 seconds before it can be asked again.";
+const CANCEL_TEXT = (name) =>
+  `${name} is incomplete. The part kept in this browser will be deleted. This cannot be undone. To keep it, close this page instead. That stops every download of this page. You can resume them later, if the bots can continue a file.`;
+
+// A close of the dialog moves the focus a task later.
+const entryFocused = (page) => page.waitForFunction(() => document.activeElement.matches("#entries li"));
+
+const confirmCancel = async (page) => {
+  await press(page, "Cancel");
+  await press(page, "Cancel download");
+};
+
+/** Collects what is announced from then on. */
+const hear = (page) =>
+  page.evaluate(() => {
+    window.said = [];
+    const status = document.querySelector("#downloads-status");
+    new MutationObserver(() => window.said.push(status.textContent)).observe(status, { childList: true });
+  });
+
+/** What the worker of the newest transfer would say. */
+const tellWorker = (page, data) => page.evaluate((data) => window.workers.at(-1).onmessage({ data }), data);
+
+/** A download of the file of `bot`, cut nowhere, with `sent` of its `content` stored. */
+async function runningOf(page, bot, content, sent) {
+  const connected = offer(bot, FILES[bot], content.length);
+  await press(page, "Download");
+  const socket = await connected;
+  socket.write(content.subarray(0, sent));
+  // The page knows of every byte sent.
+  await page.waitForFunction(
+    (start) => document.querySelector("#entries li:first-child .progress").textContent.startsWith(start),
+    `${Math.floor((sent * 100) / content.length)}%`,
+  );
+  return socket;
+}
+
+test("a cancel before the offer asks nothing and withdraws the request", async () => {
+  const page = await found("made up withdraw");
+  const sent = received("WithdrawBot", "XDCC SEND #1");
+  await press(page, "Download");
+  await says(page, ENTRY, WAITING);
+  await sent;
+  const withdrawn = received("WithdrawBot", "XDCC CANCEL");
+
+  await press(page, "Cancel");
+
+  await says(page, ENTRY, CANCELLED);
+  await says(page, RESULT, CANCELLED);
+  assert.equal(await dialog(page).isVisible(), false);
+  assert.equal(await page.locator(".state.error").count(), 0);
+  assert.deepEqual(await buttons(page), ["Dismiss"]);
+  await control(page, "Download").waitFor();
+  await entryFocused(page);
+  assert.deepEqual(await files(page), {});
+  await withdrawn;
+
+  await page.reload();
+  await page.locator("#query").waitFor();
+  assert.equal(await page.locator("#entries li").count(), 0);
+});
+
+test("a confirmed cancel stops the bot and keeps nothing, and Download then starts from 0", async () => {
+  const page = await found("made up run");
+  const content = bytes(MIB);
+  let socket = await runningOf(page, "RunBot", content, MIB / 2);
+  // The daemon may reset it, which `once` would take for a failure.
+  const closed = new Promise((done) => socket.once("close", done));
+  await hear(page);
+
+  await press(page, "Cancel");
+  await says(page, "#remove-title", "Cancel this download?");
+  await says(page, "#remove-text", CANCEL_TEXT(FILES.RunBot));
+  assert.equal(await focusedText(page), "Keep");
+  await press(page, "Cancel download");
+
+  await says(page, ENTRY, CANCELLED);
+  await entryFocused(page);
+  assert.deepEqual(await page.evaluate(() => window.said), [`${FILES.RunBot}: ${CANCELLED}`]);
+  assert.deepEqual(await files(page), {});
+  // The daemon sees that the page left when it next writes.
+  keepSending(socket, MIB);
+  await bounded(closed, "the bot connection to close");
+
+  socket = await runningOf(page, "RunBot", content, MIB / 2);
+  assert.equal(socket.position, 0);
+  assert.equal(await page.locator("#entries li").count(), 1);
+  for (const keep of [() => press(page, "Keep"), () => page.keyboard.press("Escape")]) {
+    await press(page, "Cancel");
+    await keep();
+    assert.equal(await dialog(page).isVisible(), false);
+    assert.equal(await focusedText(page), "Cancel");
+    await says(page, ENTRY, RUNNING);
+  }
+  socket.end(content.subarray(MIB / 2));
+  await says(page, ENTRY, COMPLETE);
+  assert.equal(sha256((await saved(page)).data), sha256(content));
+});
+
+test("a cut leaves the cancel dialog open, and no request follows the cancel", async () => {
+  for (const confirmed of [false, true]) {
+    const page = await found("made up lost");
+    const socket = await runningOf(page, "LostBot", bytes(MIB), MIB / 2);
+    await press(page, "Cancel");
+
+    socket.destroy();
+    await willResume(page, "512 KB", "1 MB", 1);
+    assert.equal(await dialog(page).isVisible(), true);
+
+    if (confirmed) {
+      await press(page, "Cancel download");
+      await says(page, ENTRY, CANCELLED);
+      assert.deepEqual(await files(page), {});
+    } else {
+      // The button that opened the dialog is gone.
+      await press(page, "Keep");
+      await entryFocused(page);
+      assert.deepEqual(await buttons(page), ["Stop trying"]);
+    }
+    assert.equal(downloadRequests(page).length, 1);
+    await page.context().close();
+  }
+});
+
+test("a download that asks again can be cancelled", async () => {
+  const page = await downloading([10 * K, "hang"]);
+  await tick(page, 1);
+  await says(page, ENTRY, ASKING);
+  await requested(page, 2);
+
+  await confirmCancel(page);
+
+  await says(page, ENTRY, CANCELLED);
+  assert.deepEqual(await files(page), {});
+  assert.equal((await froms(page)).length, 2);
+});
+
+test("a download that ends behind the cancel dialog closes it and keeps its file", async () => {
+  for (const failure of [false, true]) {
+    const page = await found("made up end");
+    await listen(page);
+    const socket = await runningOf(page, "EndBot", bytes(MIB), MIB / 2);
+    await hear(page);
+    await press(page, "Cancel");
+
+    let text = COMPLETE;
+    if (failure) {
+      text = `The browser could not write the file. ${keptText("512 KB", "1 MB")}`;
+      await hasBytes(page, MIB / 2);
+      const record = { name: FILES.EndBot, size: MIB, network: "example", bot: "EndBot", number: 1, started: 1 };
+      await tellWorker(page, { state: "interrupted", code: "write", record, stored: MIB / 2 });
+    } else {
+      socket.end(bytes(MIB / 2, MIB / 2));
+    }
+
+    await says(page, ENTRY, text);
+    assert.equal(await dialog(page).isVisible(), false);
+    await entryFocused(page);
+    await says(page, "#downloads-status", `${FILES.EndBot}: ${text}`);
+    assert.deepEqual(await page.evaluate(() => window.said), [`${FILES.EndBot}: ${text}`]);
+    assert.equal((await storedNames(page)).length, 2);
+    await page.context().close();
+  }
+});
+
+test("a cancel that comes too late or cannot delete keeps the file", async () => {
+  // The end of the answer waits for the cancel.
+  const held = `const read = ReadableStreamDefaultReader.prototype.read;
+    ReadableStreamDefaultReader.prototype.read = async function () {
+      const chunk = await read.call(this);
+      if (chunk.done) await new Promise((go) => addEventListener("message", ({ data }) => data.cancel && go()));
+      return chunk;
+    };`;
+  for (const [steps, more, text, offered, stored] of [
+    [[100 * K], held, COMPLETE, ["Save to disk", "Remove from browser"], 100 * K],
+    [
+      [{ stall: 10 * K }],
+      refuseRemoval,
+      `${REMOVAL_FAILED} ${keptText("10 KB", "100 KB")}`,
+      ["Resume", "Remove from browser"],
+      10 * K,
+    ],
+  ]) {
+    const page = await downloading(steps, { more });
+    await hasBytes(page, stored);
+    await says(page, ENTRY, RUNNING);
+    await page.waitForFunction(() => document.querySelector("#entries .progress").textContent !== "");
+
+    await confirmCancel(page);
+
+    await says(page, ENTRY, text);
+    assert.deepEqual(await buttons(page), offered);
+    assert.equal((await files(page))[(await storedNames(page))[0]], stored);
+    await page.context().close();
+  }
+});
+
+test("a double click on Cancel leaves Cancelled, which Dismiss removes", async () => {
+  const page = await downloading(["hang"]);
+  await says(page, ENTRY, WAITING);
+
+  await control(page, "Cancel").dblclick();
+
+  await says(page, ENTRY, CANCELLED);
+  assert.equal(await page.locator("#entries li").count(), 1);
+  await press(page, "Dismiss");
+  await says(page, "#downloads-note", "No downloads in this browser.");
+});
+
+test("a download cancelled in one tab is gone in the other", async () => {
+  const first = await downloading([{ stall: 10 * K }]);
+  await hasBytes(first, 10 * K);
+  const second = await first.context().newPage();
+  await second.goto(base);
+  await says(second, ENTRY, ELSEWHERE);
+  assert.equal(await second.locator("#entries button:visible").count(), 0);
+
+  await confirmCancel(first);
+
+  await says(second, ENTRY, GONE);
+});
+
+test("cancelling one of three downloads leaves the others, on a screen of 320px", async () => {
+  if (screenshots) await mkdir(screenshots, { recursive: true });
+  for (const colorScheme of ["light", "dark"]) {
+    const page = await interrupted();
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.emulateMedia({ colorScheme });
+    const shot = (view, fullPage = true) =>
+      screenshots && page.screenshot({ path: join(screenshots, `cancel-${view}-320-${colorScheme}.png`), fullPage });
+    const overflow = (selector) => page.$eval(selector, (node) => node.scrollWidth - node.clientWidth);
+    await page.route("**/api/download*bot=ExampleBot*", () => {});
+    await search(page, "made up tar");
+    await says(page, "#results-title", '1 pack for "made up tar"');
+    await press(page, "Download");
+    await says(page, ENTRY, WAITING);
+    await search(page, "made up three");
+    await says(page, "#results-title", '1 pack for "made up three"');
+    await runningOf(page, "ThreeBot", bytes(MIB), MIB / 2);
+    const states = () => page.locator("#entries .state").allTextContents();
+    assert.deepEqual(await states(), [RUNNING, WAITING, KEPT]);
+    assert.equal(await overflow("html"), 0);
+    await shot("states");
+
+    await page.locator("#entries li:first-child").getByRole("button", { name: /^Cancel / }).click();
+    assert.equal(await overflow("#remove-dialog"), 0);
+    await shot("dialog", false);
+    await press(page, "Cancel download");
+
+    await says(page, ENTRY, CANCELLED);
+    assert.deepEqual(await states(), [CANCELLED, WAITING, KEPT]);
+    assert.equal(await overflow("html"), 0);
+    await shot("cancelled");
+    await page.context().close();
+  }
+});
+
+test("a download that ends does not close the dialog of a removal", async () => {
+  const page = await seeded([
+    [`${id(1)}.data`, 10 * K], [`${id(1)}.part`, record(100 * K, { started: 2 })],
+    [`${id(2)}.data`, 10 * K], [`${id(2)}.part`, record(100 * K)],
+  ]);
+  await page.goto(base);
+  await enter(page, TOKEN);
+  await page.locator("#entries li").nth(1).waitFor();
+  await scripted(page, [{ stall: 10 * K }]);
+  await page.locator("#entries li:first-child").getByRole("button", { name: /^Resume / }).click();
+  await says(page, ENTRY, RUNNING);
+  await press(page, "Cancel");
+  await press(page, "Keep");
+  await press(page, "Remove from browser");
+
+  await tellWorker(page, { state: "interrupted", code: "write", record: JSON.parse(record(100 * K)), stored: 10 * K });
+
+  await says(page, ENTRY, `The browser could not write the file. ${keptText("10 KB", "100 KB")}`);
+  assert.equal(await dialog(page).isVisible(), true);
+  await says(page, "#remove-title", "Remove this incomplete download?");
 });
