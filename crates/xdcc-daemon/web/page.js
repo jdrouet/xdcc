@@ -165,6 +165,55 @@ function amount(bytes) {
 
 const size = (bytes) => (bytes === 0 ? "unknown" : `about ${amount(bytes)}`);
 
+function timeLeft(seconds) {
+  if (seconds < 60) return "less than 1 min left";
+  let minutes = Math.ceil(seconds / 60);
+  if (minutes <= 59) return `about ${minutes} min left`;
+  minutes = Math.ceil(minutes / 10) * 10;
+  if (minutes >= 24 * 60) return "1 day or more left";
+  const rest = minutes % 60 === 0 ? "" : ` ${minutes % 60} min`;
+  return `about ${Math.floor(minutes / 60)} h${rest} left`;
+}
+
+// `notes` are pairs of a time in milliseconds and the bytes written then, the oldest first.
+function progressText({ notes, written, size: bytes }) {
+  if (bytes === 0) return "";
+  const percentage = `${Math.floor((written * 100) / bytes)}%`;
+  const [now, last] = notes.at(-1);
+  const stall = now - notes.find(([, then]) => then === last)[0];
+  if (stall >= 10_000) return `${percentage}, no data arriving`;
+  // What was added, and in how long, over the notes of a window.
+  const over = (window) => {
+    const [from, then] = notes.find(([time]) => now - time <= window);
+    return [last - then, now - from];
+  };
+  const [added, time] = over(5000);
+  // Equal notes give no speed rather than a speed of 0.
+  if (stall >= 5000 || time < 3000 || added === 0) return percentage;
+  const line = `${percentage}, ${amount((added * 1000) / time)}/s`;
+  const [all, long] = over(30_000);
+  return long < 10_000 ? line : `${line}, ${timeLeft(((bytes - written) * long) / all / 1000)}`;
+}
+
+function showProgress(download) {
+  const text = download.state === "running" ? progressText(download) : "";
+  const { progress } = download.entry;
+  if (progress.textContent !== text) progress.textContent = text;
+  progress.hidden = text === "";
+}
+
+// Runs while a download does.
+let ticking = null;
+
+function tick() {
+  const now = performance.now();
+  for (const download of kept) {
+    if (download.state !== "running") continue;
+    download.notes = [...download.notes, [now, download.written]].filter(([time]) => now - time <= 30_000);
+    showProgress(download);
+  }
+}
+
 function element(tag, ...children) {
   const node = document.createElement(tag);
   node.append(...children);
@@ -278,8 +327,15 @@ function paint(download, state, text = STATES[state], message = "") {
   // Only while leaving would lose something.
   const listen = [...kept].some(isBusy) ? addEventListener : removeEventListener;
   listen("beforeunload", warnBeforeLeaving);
+  if ([...kept].some((other) => other.state === "running")) {
+    ticking ??= setInterval(tick, 1000);
+  } else {
+    clearInterval(ticking);
+    ticking = null;
+  }
   const { entry, result } = download;
   write(entry, download);
+  showProgress(download);
   entry.save.hidden = state !== "complete" && state !== "asked";
   entry.remove.hidden = entry.save.hidden && !isPartial(download);
   entry.resume.hidden = state !== "interrupted" && state !== "not_resumed";
@@ -527,14 +583,15 @@ function addEntry(pack, download) {
   download.number = pack.number;
   const node = card(pack);
   node.dataset.started = download.started;
-  const entry = { node, ...stateLines() };
+  const entry = { node, ...stateLines(), progress: element("p") };
+  entry.progress.className = "progress";
   entry.save = button("Save to disk", () => save(download));
   entry.resume = button("Resume", () => transfer(download, "resume"));
   entry.again = button("Start again", () => confirmStartAgain(download));
   entry.stop = button("Stop trying", () => download.worker.postMessage({ stop: true }));
   entry.remove = button("Remove from browser", () => confirmRemoval(download));
   entry.dismiss = button("Dismiss", () => forgetDownload(download));
-  node.append(entry.state, entry.answer, field(entry.save, entry.resume, entry.again, entry.stop, entry.remove, entry.dismiss));
+  node.append(entry.state, entry.answer, entry.progress, field(entry.save, entry.resume, entry.again, entry.stop, entry.remove, entry.dismiss));
   download.entry = entry;
   kept.add(download);
   const older = [...entries.children].find((other) => Number(other.dataset.started) < download.started);
@@ -566,6 +623,7 @@ function follow(download, job) {
       // The partial file is now of the file that arrives.
       download.other = false;
       describe(download, data.record);
+      download.notes = [[performance.now(), data.written]];
       paint(download, "running");
     } else if (data.state === "retry") {
       download.told ??= new Set();

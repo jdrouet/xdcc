@@ -40,6 +40,7 @@ const FILES = {
   ChangeBot: "made up changed.bin",
   ThriceBot: "made up thrice.bin",
   OddBot: "made up odd: part?.bin",
+  ProgressBot: "made up progress.bin",
 };
 
 start({
@@ -2883,4 +2884,87 @@ test("screenshots of a partial file", { skip: !screenshots && "XDCC_SCREENSHOTS 
     }
     await page.context().close();
   }
+});
+
+const line = (page) => page.textContent("#entries .progress");
+
+/** A download on a clock that only `second` moves, and what its worker would say. */
+async function clocked() {
+  const page = await downloading(["hang"]);
+  await says(page, ENTRY, WAITING);
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(1000);
+  const tell = (data) => page.evaluate((data) => window.workers.at(-1).onmessage({ data }), data);
+  const record = (size) => ({ name: TAR, size, network: "example", bot: "ExampleBot", number: 1, started: 1 });
+  const running = (size, written) => tell({ state: "running", record: record(size), written });
+  const second = async (written) => {
+    await tell({ state: "progress", written });
+    await page.clock.runFor(1000);
+    return line(page);
+  };
+  return { page, tell, record, running, second };
+}
+
+test("the progress of a transfer has its speed from 3 seconds and its time left from 10", async () => {
+  const { page, tell, record, running, second } = await clocked();
+  await running(100 * MIB, 0);
+  assert.equal(await line(page), "0%");
+  const status = await page.textContent("#downloads-status");
+
+  for (let s = 1; s <= 10; s += 1) {
+    const text = await second(s * MIB);
+    const speed = s < 3 ? "" : ", 1 MB/s";
+    assert.equal(text, `${s}%${speed}${s < 10 ? "" : ", about 2 min left"}`);
+  }
+  for (let silent = 1; silent <= 12; silent += 1) {
+    const text = await second(10 * MIB);
+    assert.ok(!text.includes(" 0 KB/s"), text);
+    if (silent >= 5) assert.equal(text, silent < 10 ? "10%" : "10%, no data arriving");
+  }
+  assert.match(await second(11 * MIB), /^11%, [\d.]+ KB\/s, /);
+  for (let s = 12; s <= 15; s += 1) await second(s * MIB);
+  assert.match(await second(16 * MIB), /^16%, 1 MB\/s, /);
+
+  // A timer that is a minute late counts nothing of what came meanwhile.
+  await tell({ state: "progress", written: 76 * MIB });
+  await page.clock.fastForward(60_000);
+  assert.equal(await line(page), "76%");
+  for (const [s, text] of [[77, "77%"], [78, "78%"], [79, "79%, 1 MB/s"]]) assert.equal(await second(s * MIB), text);
+  assert.equal(await page.textContent("#downloads-status"), status);
+
+  await tell({ state: "interrupted", code: "cut", record: record(100 * MIB), stored: 79 * MIB });
+  assert.equal(await page.locator("#entries .progress").isHidden(), true);
+  assert.equal(await page.locator("#packs .progress").count(), 0);
+});
+
+test("the speed does not count the bytes already there, and the time left is rounded up", async () => {
+  const { page, running, second } = await clocked();
+  await running(100 * MIB, 60 * MIB);
+  assert.equal(await line(page), "60%");
+  for (const [s, text] of [[61, "61%"], [62, "62%"], [63, "63%, 1 MB/s"]]) assert.equal(await second(s * MIB), text);
+
+  // 1000 bytes a second, for 10 seconds.
+  for (const [left, text] of [
+    [59, "less than 1 min left"],
+    [60, "about 1 min left"],
+    [59 * 60, "about 59 min left"],
+    [59 * 60 + 1, "about 1 h left"],
+    [2 * 3600 + 600, "about 2 h 10 min left"],
+    [24 * 3600, "1 day or more left"],
+  ]) {
+    await running(10_000 + 1000 * left, 0);
+    for (let s = 1; s < 10; s += 1) await second(1000 * s);
+    assert.equal((await second(10_000)).split(", ").at(-1), text);
+  }
+  await running(0, 0);
+  assert.equal(await page.locator("#entries .progress").isHidden(), true);
+});
+
+test("the progress of a real transfer is the part of the file that is there", async () => {
+  const page = await found("made up progress");
+  const connected = offer("ProgressBot", FILES.ProgressBot, MIB);
+  await press(page, "Download");
+  (await connected).write(bytes(MIB / 2));
+
+  await page.waitForFunction(() => document.querySelector("#entries .progress").textContent.startsWith("50%"));
 });

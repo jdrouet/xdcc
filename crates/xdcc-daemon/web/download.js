@@ -263,7 +263,7 @@ async function download({ id, mode, token, pack, announced, reserved }, director
           handle.flush();
           flushed = stored;
         }
-        if (Date.now() - told >= 1000) {
+        if (Date.now() - told >= 250) {
           told = Date.now();
           postMessage({ state: "progress", written: stored });
         }
