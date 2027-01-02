@@ -194,6 +194,8 @@ async function download({ id, mode, token, pack, announced, reserved }, director
       const timer = setTimeout(() => controller.abort(), STALL);
       return promise.finally(() => clearTimeout(timer));
     };
+    // Reports what a burst ends with.
+    let report = null;
     try {
       const { network, bot, number } = record ?? pack;
       // What the answer must be the rest of.
@@ -280,14 +282,18 @@ async function download({ id, mode, token, pack, announced, reserved }, director
           handle.flush();
           flushed = stored;
         }
-        if (Date.now() - told >= 250) {
+        const tell = () => {
           told = Date.now();
           postMessage({ state: "progress", written: stored });
-        }
+        };
+        clearTimeout(report);
+        if (Date.now() - told >= 250) tell();
+        else report = setTimeout(tell, 250);
       }
       handle.flush();
       return !over && stored === record.size ? null : { code: "cut" };
     } finally {
+      clearTimeout(report);
       // So the daemon stops the bot.
       controller.abort();
     }

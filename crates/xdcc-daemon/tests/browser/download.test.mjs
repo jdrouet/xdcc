@@ -3489,3 +3489,27 @@ test("a download that ends does not close the dialog of a removal", async () => 
   assert.equal(await dialog(page).isVisible(), true);
   await says(page, "#remove-title", "Remove this incomplete download?");
 });
+
+test("the bytes that come just before a silence are reported", async () => {
+  // The one chunk of the answer arrives as two, one right after the other.
+  const burst = `const read = ReadableStreamDefaultReader.prototype.read;
+    let rest = null;
+    ReadableStreamDefaultReader.prototype.read = async function () {
+      if (rest !== null) {
+        const value = rest;
+        rest = null;
+        return { done: false, value };
+      }
+      const chunk = await read.call(this);
+      if (chunk.done) return chunk;
+      rest = chunk.value.subarray(K);
+      return { done: false, value: chunk.value.subarray(0, K) };
+    };
+    const K = 1024;`;
+
+  const page = await downloading([{ stall: 49 * K }], { more: burst });
+
+  await page
+    .waitForFunction(() => document.querySelector("#entries .progress").textContent.startsWith("49%"))
+    .catch(async () => assert.match(await line(page), /^49%/));
+});
