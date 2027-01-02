@@ -295,7 +295,7 @@ They start when a transfer is cut after the file started, in a page that is stil
 | Wait before it | 35 s | 1 min | 2 min | 4 min | 5 min |
 
 - The wait starts when the page sees the cut, or the failure of the attempt before. All are longer than the 30 seconds for which the daemon reserves a bot after a withdrawn request. Together they last over 12 minutes, which leaves time for a daemon that restarts and logs in again.
-- Until #55 is done, the daemon can take up to 120 seconds to see that the browser lost the connection, and the bot stays busy until then. Attempts 1 and 2 can end with `bot_busy` for that reason. Attempt 3 comes after more than 3 minutes. They are not made longer: when the bot made the cut, it is free at once.
+- The daemon sees at once that the browser closed the connection. A connection lost without a close, because the network is gone or the computer sleeps, can keep the bot busy for up to 120 seconds. Attempts 1 and 2 can end with `bot_busy` for that reason. Attempt 3 comes after more than 3 minutes. They are not made longer: when the bot made the cut, it is free at once.
 - **Progress**: an attempt made progress if, when it ends, the file is larger than it has ever been since the worker started, by at least one byte. The size on opening the file, before going back, is the first value to beat. So bytes received a second time are no progress. When "Start again" discards the partial file, the count of bytes to beat goes back to 0.
 - An attempt with progress resets the count, and the next wait is 35 seconds again. An attempt without progress counts as failed, whether it started a transfer or not. This suits a bot that closes abruptly and loses the last megabytes each time: each attempt brings the end closer.
 - **It always ends**: there are at most 50 attempts in all after a cut, with or without progress, and only the user starts new ones, with "Resume". Without that limit, a bot that gives one byte at a time would be asked for ever.
@@ -416,7 +416,6 @@ There is still no breakpoint. At 320px wide, buttons take several lines and noth
 
 - **#11**: percentage, speed and time left go between the state and the buttons of an entry. They count the bytes already there, so a resumed download doesn't restart at 0%. "Cancel" is the button of "Waiting", "Asking again" and "Running". It deletes the partial file, where "Stop trying" keeps it.
 - **#13**: waiting in the queue of a bot is another state between "Waiting" and "Running". `bot_queued` then no longer ends an attempt.
-- **#55**: once it is done, a bot is free within 5 seconds. The text of `bot_busy` and the remark on attempts 1 and 2 then change.
 
 ## Browser support
 

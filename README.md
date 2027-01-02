@@ -191,7 +191,7 @@ A search has at most 200 characters and 20 words. Results are ordered by file na
 - Complete and partial files stay in the browser after a reload and after "Forget token", until you remove them. On a borrowed computer, remove them yourself. The browser may also delete them.
 - The page checks the room before it asks the bot, from what the browser reports. The report can be wrong. Safari before 17 reports nothing, so there the page cannot check before asking.
 - Firefox limits what a site may store, to at most 10 GiB unless you accept when it asks to store more. The private windows of Firefox and Safari cannot store files.
-- After a cut, or after the page is closed while a bot sends nothing, the daemon may only notice when it next writes to the page. The bot can stay busy for up to 2 minutes.
+- Closing the page frees the bot at once. When the connection is lost without being closed, for example because the network is gone or the computer sleeps, the daemon may only notice when it next writes to the page. The bot can then stay busy for up to 2 minutes.
 
 #### Interrupted downloads
 
