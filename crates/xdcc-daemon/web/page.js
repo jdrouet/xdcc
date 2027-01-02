@@ -319,6 +319,9 @@ const holdsRoom = ({ state }) => state === "running" || state === "retry" || sta
 
 const isBusy = (download) => download.state === "checking" || download.state === "waiting" || holdsRoom(download);
 
+// A modal dialog silences the live region: the last text of each download waits for its end.
+const held = new Map();
+
 // Shows the state in the entry and in the result that started the download.
 function paint(download, state, text = STATES[state], message = "") {
   const changed = state !== download.state || text !== download.text;
@@ -351,7 +354,10 @@ function paint(download, state, text = STATES[state], message = "") {
   if (state === "retry" || state === "running") download.told?.add(state);
   if (changed && !repeated) {
     const said = message === "" ? "" : ` Received from IRC: "${message}"`;
-    downloadsStatus.textContent = `${name}: ${text}${said}`;
+    const news = `${name}: ${text}${said}`;
+    // Not empty until the close event, which comes after the dialog is closed.
+    if (removeDialog.open || held.size > 0) held.set(download, news);
+    else downloadsStatus.textContent = news;
   }
   if (result.download === download) {
     write(result, download);
@@ -989,6 +995,11 @@ searchForm.addEventListener("submit", (event) => {
 more.addEventListener("click", showMore);
 showDownloads.addEventListener("click", () => downloadsTitle.focus());
 keepButton.addEventListener("click", () => removeDialog.close());
+removeDialog.addEventListener("close", () => {
+  if (held.size === 0) return;
+  downloadsStatus.textContent = [...held.values()].join(" ");
+  held.clear();
+});
 forget.addEventListener("click", () => {
   dropToken();
   queryInput.value = "";

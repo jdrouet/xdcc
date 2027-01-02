@@ -2968,3 +2968,41 @@ test("the progress of a real transfer is the part of the file that is there", as
 
   await page.waitForFunction(() => document.querySelector("#entries .progress").textContent.startsWith("50%"));
 });
+
+test("what happens behind a dialog is said once it closes", async () => {
+  for (const close of [(page) => press(page, "Keep"), (page) => page.keyboard.press("Escape")]) {
+    const page = await interrupted();
+    // By bot, as each is asked for once.
+    const routes = {};
+    await page.route("**/api/download*", (route) => {
+      routes[new URL(route.request().url()).searchParams.get("bot")] = route;
+    });
+    for (const words of ["made up tar", "made up cut"]) {
+      const sent = page.waitForRequest("**/api/download*");
+      await search(page, words);
+      await says(page, "#results-title", `1 pack for "${words}"`);
+      await press(page, "Download");
+      await sent;
+    }
+    await press(page, "Remove from browser");
+    const before = await page.textContent("#downloads-status");
+    await page.evaluate(() => {
+      const status = document.querySelector("#downloads-status");
+      window.said = [];
+      new MutationObserver(() => window.said.push(status.textContent)).observe(status, { childList: true });
+    });
+
+    await routes.ExampleBot.fulfill({ status: 200, body: "abc" });
+    await says(page, "#entries li:nth-child(2) .state", COMPLETE);
+    await json(routes.CutBot, 500, { error: "internal" });
+    await says(page, ENTRY, UNKNOWN);
+    assert.equal(await page.textContent("#downloads-status"), before);
+
+    await close(page);
+
+    const both = `pack-1: ${COMPLETE} made up cut.bin: ${UNKNOWN}`;
+    await says(page, "#downloads-status", both);
+    assert.deepEqual(await page.evaluate(() => window.said), [both]);
+    await page.context().close();
+  }
+});
