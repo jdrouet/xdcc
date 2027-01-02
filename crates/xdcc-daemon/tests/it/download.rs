@@ -195,6 +195,22 @@ impl Daemon {
         (client, stream)
     }
 
+    /// Like `running`, for a download resumed at `from`.
+    async fn resumed(&mut self, from: usize, sent: usize) -> (TcpStream, TcpStream) {
+        let bot = FakeBot::bind().await;
+        let path = expecting("made-up.mkv", &SIZE.to_string());
+        let range = format!("bytes={from}-");
+        let mut client = open_ranges(self.address, &path, &[&range]).await;
+        self.offered(&bot.offer_line(SIZE)).await;
+        self.resumes(&bot, from, from).await;
+        let mut stream = bot.accept().await;
+        stream.write_all(&file(SIZE)[from..sent]).await.unwrap();
+        assert_eq!(head(&mut client, &path).await.status, 206);
+        let mut body = vec![0; sent - from];
+        client.read_exact(&mut body).await.unwrap();
+        (client, stream)
+    }
+
     async fn withdrawn(&mut self) {
         self.servers[0].expect(REMOVE).await;
         self.servers[0].expect(CANCEL).await;
@@ -449,12 +465,6 @@ async fn frees_the_bot_and_the_download_after_every_failure() {
     sent.await.unwrap();
     daemon.later(20).await;
 
-    // The client leaves, while the bot says nothing.
-    let (client, stream) = daemon.running(SIZE, SIZE / 2).await;
-    drop(client);
-    closed(stream).await;
-    daemon.later(20).await;
-
     // The bot goes silent. Other connections keep their own limit.
     let (mut client, stream) = daemon.running(SIZE, SIZE / 2).await;
     let mut half = TcpStream::connect(address).await.unwrap();
@@ -539,6 +549,12 @@ async fn slows_the_bot_down_for_a_reader_that_stops() {
         before = now;
     }
     assert!(before < SIZE / 4, "{before}");
+
+    // A reader that only pauses has not left. Together, less than the idle limit.
+    daemon.later(50).await;
+    daemon.later(50).await;
+    let busy = get(daemon.address, &path).await;
+    assert_eq!(busy.body, r#"{"error":"bot_busy"}"#);
 
     let mut received = Context::new(&SHA256);
     let mut buffer = vec![0; PIECE];
@@ -839,4 +855,65 @@ async fn sends_no_byte_when_the_bot_does_not_resume() {
     assert_eq!(answer.status, 502);
     assert_eq!(rest(&mut client).await, br#"{"error":"not_resumed"}"#);
     daemon.gave_up(&bot).await;
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Leave {
+    Close,
+    Reset,
+    /// Stops sending, and could still read.
+    HalfClose,
+}
+
+#[tokio::test]
+async fn hangs_up_on_a_silent_bot_as_soon_as_its_client_leaves() {
+    let mut daemon = start("leaves", true).await;
+    let path = path("alpha", "PackBot");
+
+    for leave in [Leave::Close, Leave::Reset, Leave::HalfClose] {
+        for from in [0, 100] {
+            // So that the pace delays nothing once the client has left.
+            daemon.later(20).await;
+            let (mut client, silent) = if from == 0 {
+                daemon.running(SIZE, SIZE / 2).await
+            } else {
+                daemon.resumed(from, SIZE / 2).await
+            };
+            // The bot is held until the client leaves.
+            let busy = get(daemon.address, &path).await;
+            assert_eq!(busy.body, r#"{"error":"bot_busy"}"#);
+            let half_closed = match leave {
+                Leave::Close => {
+                    drop(client);
+                    None
+                }
+                Leave::Reset => {
+                    client.set_zero_linger().unwrap();
+                    drop(client);
+                    None
+                }
+                Leave::HalfClose => {
+                    client.shutdown().await.unwrap();
+                    Some(client)
+                }
+            };
+
+            let served_again = async {
+                closed(silent).await;
+                let bot = FakeBot::bind().await;
+                let mut client = open(daemon.address, &path).await;
+                daemon.offered(&bot.offer_line(4)).await;
+                let mut stream = bot.accept().await;
+                stream.write_all(b"made").await.unwrap();
+                stream.shutdown().await.unwrap();
+                assert_eq!(head(&mut client, &path).await.status, 200);
+                assert_eq!(rest(&mut client).await, b"made");
+                closed(stream).await;
+            };
+            let in_time = timeout(Duration::from_secs(5), served_again).await;
+
+            assert!(in_time.is_ok(), "{leave:?} from {from}: still busy");
+            drop(half_closed);
+        }
+    }
 }
