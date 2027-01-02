@@ -3235,15 +3235,15 @@ const hear = (page) =>
 const tellWorker = (page, data) => page.evaluate((data) => window.workers.at(-1).onmessage({ data }), data);
 
 /** A download of the file of `bot`, cut nowhere, with `sent` of its `content` stored. */
-async function runningOf(page, bot, content, sent) {
-  const connected = offer(bot, FILES[bot], content.length);
+async function runningOf(page, bot, content, sent, announced = content.length) {
+  const connected = offer(bot, FILES[bot], announced);
   await press(page, "Download");
   const socket = await connected;
   socket.write(content.subarray(0, sent));
   // The page knows of every byte sent.
   await page.waitForFunction(
     (start) => document.querySelector("#entries li:first-child .progress").textContent.startsWith(start),
-    `${Math.floor((sent * 100) / content.length)}%`,
+    `${Math.floor((sent * 100) / announced)}%`,
   );
   return socket;
 }
@@ -3276,12 +3276,13 @@ test("a cancel before the offer asks nothing and withdraws the request", async (
 test("a confirmed cancel stops the bot and keeps nothing, and Download then starts from 0", async () => {
   const page = await found("made up run");
   const content = bytes(MIB);
-  let socket = await runningOf(page, "RunBot", content, MIB / 2);
+  // Far more than is ever sent, so that only the page can end this transfer.
+  let socket = await runningOf(page, "RunBot", content, MIB, 64 * MIB);
   // The daemon may reset it, which `once` would take for a failure.
   const closed = new Promise((done) => socket.once("close", done));
   await hear(page);
 
-  await press(page, "Cancel");
+  await control(page, "Cancel").press("Enter");
   await says(page, "#remove-title", "Cancel this download?");
   await says(page, "#remove-text", CANCEL_TEXT(FILES.RunBot));
   assert.equal(await focusedText(page), "Keep");
