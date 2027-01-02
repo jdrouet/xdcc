@@ -193,9 +193,15 @@ A search has at most 200 characters and 20 words. Results are ordered by file na
 - Firefox limits what a site may store, to at most 10 GiB unless you accept when it asks to store more. The private windows of Firefox and Safari cannot store files.
 - Closing the page frees the bot at once. When the connection is lost without being closed, for example because the network is gone or the computer sleeps, the daemon may only notice when it next writes to the page. The bot can then stay busy for up to 2 minutes.
 
+#### Progress and cancelling
+
+A running download shows its percentage, then its speed after 3 seconds and the time left after 10. When no byte arrives for 10 seconds, it says "no data arriving".
+
+**Cancel.** Choose "Cancel" while the page asks the bot or receives the file. The page deletes the partial file, after a confirmation if part of the file is kept. To keep that part, close the page instead, which stops every download of the page. While the page waits to try again, choose "Stop trying", then "Remove from browser". If you cancel before the bot sends anything, it may need 30 seconds before it can be asked again.
+
 #### Interrupted downloads
 
-A download that stops after its file started to arrive keeps its partial file, which the page lists with the number of bytes it has.
+A download that stops after its file started to arrive, and that you did not cancel, keeps its partial file, which the page lists with the number of bytes it has.
 
 **Automatic attempts.** When a transfer is cut and the page is still open, the page resumes it by itself. It waits 35 seconds, then 1, 2, 4 and 5 minutes after each attempt that added nothing to the file. An attempt that adds bytes brings the wait back to 35 seconds. The page stops after 5 attempts in a row without progress, after 50 attempts in all, or at once for a cause that cannot go away by itself. "Stop trying" ends them too. A hidden tab or a sleeping computer only delays an attempt.
 
@@ -363,8 +369,7 @@ Only public addresses are accepted. To try the daemon with a bot on your own mac
 
 - waiting in the queue of a bot,
 - packs or bots that ask for a password,
-- passive offers, where the bot connects to the daemon,
-- showing the progress of a download in the web page, or cancelling it there.
+- passive offers, where the bot connects to the daemon.
 
 ## Running
 

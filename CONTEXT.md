@@ -54,6 +54,10 @@ _Avoid_: Updated at
 A user's request to get one pack, from the moment it is asked until the browser has the whole file, or it failed or was cancelled. An interrupted download is not over: it can be resumed. It remembers the file it was asked for, even if the pack changes afterwards.
 _Avoid_: Job, task
 
+**Cancel**:
+Ending a download at the user's request and deleting its partial file.
+_Avoid_: Abort, stop
+
 **Offer**:
 A bot's reply to a request, saying how to fetch the file.
 _Avoid_: Send, response

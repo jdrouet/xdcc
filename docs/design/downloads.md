@@ -4,7 +4,7 @@ Design of the downloads in the web UI, for issues #10, #11 and #12. It adds to t
 
 **Job:** when I have found a pack, I want to get its file on my disk from the same page, so I don't need another program. When it is interrupted, I want it to continue where it stopped, so a network problem doesn't cost me hours. While it runs, I want to know when it will be ready, and to stop it if it isn't worth the wait.
 
-**State:** built, for #10 and #12: the [daemon part](#daemon-api) and the page. [Progress](#progress) and [cancelling](#cancelling), for #11, are designed and not built. They need nothing new from the daemon.
+**State:** built, for #10, #11 and #12: the [daemon part](#daemon-api) and the page.
 
 ## Decisions
 
@@ -228,7 +228,7 @@ The line of a running download has up to three parts, separated by a comma and a
 | No new byte for 5 seconds | "62%" |
 | No new byte for 10 seconds | "62%, no data arriving" |
 
-The last two rows win over the first three. Between 5 and 10 seconds the line doesn't speak of a problem: at the end of each file, the daemon can hold the last bytes for 5 seconds. "No data arriving" doesn't name a culprit, as the page can't know it. The line is hidden in every other state.
+The last two rows win over the first three. A speed of 0 also shows the percentage only, so the line never says "0 KB/s". Between 5 and 10 seconds the line doesn't speak of a problem: at the end of each file, the daemon can hold the last bytes for 5 seconds. "No data arriving" doesn't name a culprit, as the page can't know it. The line is hidden in every other state.
 
 - **Percentage**: `Math.floor(written * 100 / size)`, in this order of operations. `written` counts all the bytes in the file, also those there before the transfer. Rounded down, so "100%" means that every byte is there. A size of 0 shows no line.
 - **After "Resume"**: the percentage starts from the position, up to 8 MiB [before the end of the partial file](#resuming). So it can be a little lower than before, and is 0% if the partial file had 8 MiB or less: those bytes do arrive again. An automatic attempt goes back by nothing.
@@ -274,12 +274,12 @@ Races:
 
 - **The file becomes complete before the worker reads `cancel`**: it stays, and the entry shows "Complete". The worker never deletes for `cancel` a file that has its exact size, even if its record could not be written: that one is "Interrupted", as without `cancel`.
 - **The worker had ended in another way when `cancel` was sent**: `cancel` changes nothing. The entry shows how the download ended, with "Remove from browser" if something is kept.
-- **The deletion fails**: the entry is "Interrupted", with the reason "The browser could not remove this file. Another tab may be using it. Try again." "Remove from browser" tries again. If only the record or the mark is left, the next opening deletes it.
+- **The deletion fails**: the entry is "Interrupted", with the reason "The browser could not remove this file. Another tab may be using it. Try again." "Remove from browser" tries again. If only the record or the mark is left, the next opening deletes it. A download without a record has nothing to show, so a deletion that fails there still ends as "Cancelled".
 - **The page closes before the deletion**: the partial file is listed as "Interrupted" the next time.
 
 Only the tab that downloads can cancel. Another tab shows "In another tab", then "Gone" once the lock is free. That is why the worker deletes before it frees the lock: a separate removal would have to wait behind the other tab.
 
-Ignore the second click of a double click (`event.detail > 1`) on "Cancel" and "Dismiss". They take the same place one after the other, and "Cancelled" would vanish before it is read.
+Ignore the second click of a double click (`event.detail > 1`) on every button that the page makes, and on the confirm button of the dialog. "Cancel" and "Dismiss" take the same place one after the other, and "Cancelled" would vanish before it is read.
 
 ### Removing and starting again
 
@@ -454,7 +454,7 @@ They start when a transfer is cut after the file started, in a page that is stil
 - Keep the `beforeunload` warning, although the partial file now stays. Leaving still stops the download, which doesn't resume by itself on the next visit, and some bots can't continue a file. The page doesn't know that before trying. Listen to it only in "Checking", "Waiting", "Running", "Will resume" and "Asking again". The browser writes the text. Safari on iOS has no such warning, which is why "Keep this page open" is written in the state.
 - The worker waits for each write before the next read, so it reads only as fast as the storage writes.
 - "Forget token" shows "Token forgotten in this tab. Running downloads continue, but cannot resume without a token. Files, complete or not, stay in this browser until you remove them." when there are entries, and its usual text otherwise.
-- Ignore the second click of a double click (`event.detail > 1`) on the button of a result.
+- Ignore the second click of a double click, as [for "Cancel"](#cancelling).
 
 ### Saving
 
@@ -479,7 +479,7 @@ Rules, because the file is hostile and a `blob:` address belongs to the origin o
 - "Downloads (n)" moves the focus to the "Downloads" heading. So do "Dismiss" and a confirmed removal. "Keep" gives the focus back to the button that opened the dialog. A confirmed "Start again" moves it to the entry, and so does a cancel, with or without the dialog.
 - Nothing else moves the focus. A download that ends, or a list that loads, never does. The one exception is the `401`, as for a search.
 - If the focused button disappears because the state changed, move the focus to the entry.
-- When the dialog closes, by itself or by "Keep", the button that opened it may be gone. If the focus is then on nothing, move it to the entry. Not otherwise: after a `401` it is in the token input.
+- When the dialog closes, by itself or by "Keep", the button that opened it may be gone. For the dialog of a cancel, if the focus is then on the body or still inside the dialog, move it to the entry. Not otherwise: after a `401` it is in the token input.
 - At each change of state, write "{name}: {text}" in `downloads-status`, with the message from IRC if there is one. It is the only live region: the `.state` texts are not, or everything would be said twice.
 - The progress is never announced, and its line is no live region. A screen reader can read it at any time.
 - "Complete", "Cancelled" and each failure are announced once, when they happen. An open dialog makes the rest of the page inert, so a screen reader would miss them. While a dialog is open, hold the last announcement of each download, and write them together in `downloads-status` once it has closed, separated by a space.
@@ -595,7 +595,7 @@ These run in Chromium. Checks 20, 21, 30, 32, 33 and 34 need a controlled clock.
 
 #12 changed `page.js`, `download.js` and the browser tests. `index.html` and `page.css` needed nothing new.
 
-#11 touches `page.js` (entries, dialog, announcements), `download.js` (`cancel`, the rate of its reports), `page.css` (`.progress`) and the browser tests. `index.html` and the daemon should need nothing. `README.md` and [ADR 0003](../adr/0003-relay-downloads-to-the-browser.md) need the new end of a download. The architect checks this against the code.
+#11 changed `page.js` (entries, dialog, announcements), `download.js` (`cancel`, the rate of its reports), `page.css` (`.progress`), the browser tests and their harness. `index.html` and the daemon needed nothing.
 
 ### Daemon API
 
